@@ -1,280 +1,327 @@
+import asyncio
+import os
+from typing import Any, Dict, List, Optional
+
 import aiohttp
-from typing import List
-from .base import BaseMetadataFetcher
-from .models import GameMetadata, GameCharacter
+
+from .base import BaseMetadataFetcher, SourceCapabilities
+from .http import MetadataHttpClient, MetadataHttpError
+from .models import GameCharacter, GameMetadata
+
 
 class BangumiFetcher(BaseMetadataFetcher):
+    source_name = "Bangumi"
     BASE_URL = "https://api.bgm.tv/v0"
-    ACCESS_TOKEN = "orZWIXaBWr0BqtGW2zRUW7MEdXDOw8efjsAxWbqR"
+    capabilities = SourceCapabilities(
+        characters=True,
+        staff=True,
+        episodes=True,
+        relations=True,
+        calendar=True,
+        media_kinds=("anime", "visual_novel", "game"),
+    )
 
-    # User-Agent is required by Bangumi API
-    HEADERS = {
-        "User-Agent": "PotatoVN/1.0 (https://github.com/yourrepo)",
-        "Authorization": f"Bearer {ACCESS_TOKEN}",
-        "Content-Type": "application/json",
-        "Accept": "application/json"
-    }
+    def __init__(self):
+        self.http = MetadataHttpClient(self.source_name, minimum_interval=0.12)
+        self.last_error = ""
 
-    async def search(self, keyword: str) -> List[GameMetadata]:
-        url = f"{self.BASE_URL}/search/subjects"
-        params = {
-            "limit": 10,
-            "offset": 0
+    @staticmethod
+    def get_headers() -> Dict[str, str]:
+        headers = {
+            "User-Agent": os.environ.get(
+                "BANGUMI_USER_AGENT",
+                "PotatoToolbox-AnimeManager/2.0 (Windows desktop metadata client)",
+            ).strip(),
+            "Content-Type": "application/json",
+            "Accept": "application/json",
         }
-        # Bangumi v0 search uses POST body for keywords and filters
+        access_token = os.environ.get("BANGUMI_ACCESS_TOKEN", "").strip()
+        if access_token:
+            headers["Authorization"] = f"Bearer {access_token}"
+        return headers
+
+    @staticmethod
+    def _subject_types(media_kind: str) -> List[int]:
+        if media_kind == "anime":
+            return [2]
+        if media_kind in {"visual_novel", "game"}:
+            return [4]
+        return [2, 4]
+
+    async def search(self, keyword: str, media_kind: str = "visual_novel") -> List[GameMetadata]:
+        keyword = str(keyword or "").strip()
+        if not keyword:
+            return []
         payload = {
             "keyword": keyword,
-            "filter": {
-                "type": [4]  # 4 = Game
-            },
-            "sort": "match"
+            "sort": "match",
+            "filter": {"type": self._subject_types(media_kind)},
         }
-
+        params = {"limit": 20, "offset": 0}
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, headers=self.HEADERS, json=payload, params=params) as response:
-                    if response.status != 200:
-                        print(f"Bangumi search failed: {response.status}")
-                        return []
-
-                    data = await response.json()
-                    subjects = data.get("data", [])
-                    return [self._map_subject_to_metadata(s) for s in subjects]
-        except Exception as e:
-            print(f"Bangumi search error: {e}")
+                data = await self.http.request_json(
+                    session,
+                    "POST",
+                    f"{self.BASE_URL}/search/subjects",
+                    headers=self.get_headers(),
+                    params=params,
+                    json=payload,
+                    cache_ttl=10 * 60,
+                )
+            self.last_error = ""
+            return [
+                self._map_subject_to_metadata(subject, requested_kind=media_kind)
+                for subject in data.get("data", [])
+                if isinstance(subject, dict)
+            ]
+        except Exception as error:
+            self.last_error = str(error)
             return []
 
-    async def get_details(self, id: str) -> GameMetadata:
-        url = f"{self.BASE_URL}/subjects/{id}"
+    async def get_details(
+        self,
+        id: str,
+        media_kind: str = "visual_novel",
+    ) -> GameMetadata:
+        subject_id = str(id)
+        headers = self.get_headers()
+        async with aiohttp.ClientSession() as session:
+            subject = await self.http.request_json(
+                session,
+                "GET",
+                f"{self.BASE_URL}/subjects/{subject_id}",
+                headers=headers,
+                cache_ttl=24 * 60 * 60,
+                negative_ttl=10 * 60,
+            )
+            actual_kind = self._media_kind(subject, media_kind)
+            tasks = [
+                self._optional_get(session, f"/subjects/{subject_id}/characters", []),
+                self._optional_get(session, f"/subjects/{subject_id}/persons", []),
+                self._optional_get(session, f"/subjects/{subject_id}/subjects", []),
+            ]
+            if actual_kind == "anime":
+                tasks.append(self._fetch_episodes(session, subject_id))
+            else:
+                tasks.append(asyncio.sleep(0, result=[]))
+            characters_data, staff, relations, episodes = await asyncio.gather(*tasks)
 
+        metadata = self._map_subject_to_metadata(subject, requested_kind=actual_kind)
+        metadata.characters = [
+            self._map_to_character(item)
+            for item in characters_data
+            if isinstance(item, dict)
+        ]
+        metadata.staff = self._map_staff(staff)
+        metadata.relations = self._map_relations(relations)
+        metadata.episodes = [dict(item) for item in episodes if isinstance(item, dict)]
+        self.last_error = ""
+        return metadata
+
+    async def _optional_get(
+        self,
+        session: aiohttp.ClientSession,
+        path: str,
+        default: Any,
+    ) -> Any:
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, headers=self.HEADERS) as response:
-                    if response.status != 200:
-                        raise ValueError(f"Bangumi details failed: {response.status}")
+            return await self.http.request_json(
+                session,
+                "GET",
+                f"{self.BASE_URL}{path}",
+                headers=self.get_headers(),
+                cache_ttl=6 * 60 * 60,
+                negative_ttl=10 * 60,
+            )
+        except MetadataHttpError:
+            return default
 
-                    subject = await response.json()
-                    metadata = self._map_subject_to_metadata(subject)
+    async def _fetch_episodes(
+        self,
+        session: aiohttp.ClientSession,
+        subject_id: str,
+    ) -> List[Dict[str, Any]]:
+        offset = 0
+        collected: List[Dict[str, Any]] = []
+        while True:
+            data = await self._optional_get(
+                session,
+                f"/episodes?subject_id={subject_id}&limit=200&offset={offset}",
+                {},
+            )
+            if not isinstance(data, dict):
+                break
+            page = data.get("data") or []
+            collected.extend(item for item in page if isinstance(item, dict))
+            total = int(data.get("total", len(collected)) or len(collected))
+            offset += len(page)
+            if not page or offset >= total:
+                break
+        return collected
 
-                    # Fetch characters for this subject
-                    characters = await self._fetch_characters(id)
-                    metadata.characters = characters
+    @staticmethod
+    def _media_kind(subject: Dict[str, Any], requested_kind: str) -> str:
+        subject_type = subject.get("type")
+        if subject_type == 2:
+            return "anime"
+        if subject_type == 4:
+            return "visual_novel" if requested_kind == "visual_novel" else "game"
+        return requested_kind if requested_kind != "auto" else "unknown"
 
-                    return metadata
-        except Exception as e:
-            print(f"Bangumi details error: {e}")
-            raise e
-
-    async def _fetch_characters(self, subject_id: str) -> List[GameCharacter]:
-        """Fetch characters associated with a subject from Bangumi API."""
-        url = f"{self.BASE_URL}/subjects/{subject_id}/characters"
-
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, headers=self.HEADERS) as response:
-                    if response.status != 200:
-                        print(f"Bangumi characters fetch failed: {response.status}")
-                        return []
-
-                    characters_data = await response.json()
-                    # The response is a list of character relations
-                    characters = []
-                    for char_rel in characters_data[:15]:  # Limit to 15 characters
-                        char = await self._map_to_character_detailed(char_rel, session)
-                        if char:
-                            characters.append(char)
-                    return characters
-        except Exception as e:
-            print(f"Bangumi characters fetch error: {e}")
-            return []
-
-    async def _map_to_character_detailed(self, char_rel: dict, session: aiohttp.ClientSession) -> GameCharacter:
-        """Map Bangumi character relation data to GameCharacter with detailed info."""
-        # Get character ID for detailed fetch
-        char_id = char_rel.get("id")
-        if not char_id:
-            return self._map_to_character(char_rel)
-
-        # Try to fetch detailed character info
-        try:
-            url = f"{self.BASE_URL}/characters/{char_id}"
-            async with session.get(url, headers=self.HEADERS) as response:
-                if response.status == 200:
-                    detail = await response.json()
-                    return self._parse_character_detail(detail, char_rel)
-        except Exception as e:
-            print(f"Failed to fetch character detail {char_id}: {e}")
-
-        # Fall back to basic info
-        return self._map_to_character(char_rel)
-
-    def _parse_character_detail(self, detail: dict, char_rel: dict) -> GameCharacter:
-        """Parse detailed character info from Bangumi API."""
-        name = detail.get("name", "")
-
-        # Get relation type from char_rel
-        relation = char_rel.get("relation", "")
-        role = self._map_relation_to_role(relation)
-
-        # Get CV from char_rel (actors are in the relation data)
-        actors = char_rel.get("actors", [])
-        cv = None
-        if actors:
-            cv_names = [a.get("name") for a in actors if a.get("name")]
-            cv = cv_names[0] if cv_names else None
-
-        # Get images
-        images = detail.get("images", {}) or {}
-        image_url = images.get("medium", "") or images.get("large", "") or images.get("small", "")
-
-        # Get summary
-        summary = detail.get("summary", "")
-
-        # Get gender
-        gender = detail.get("gender")
-        gender_str = None
-        if gender == "male":
-            gender_str = "男"
-        elif gender == "female":
-            gender_str = "女"
-
-        # Get blood type (1=A, 2=B, 3=AB, 4=O)
-        blood_type_map = {1: "A", 2: "B", 3: "AB", 4: "O"}
-        blood_type = blood_type_map.get(detail.get("blood_type"))
-
-        # Get birthday
-        birth_year = detail.get("birth_year")
-        birth_month = detail.get("birth_mon")
-        birth_day = detail.get("birth_day")
-
-        # Parse infobox for additional info
-        height = None
-        weight = None
-        bust = None
-        age = None  # Add age parsing
-        infobox = detail.get("infobox", []) or []
-        if isinstance(infobox, list):
-            for item in infobox:
-                key = item.get("key", "").lower()
-                value = item.get("value", "")
-                if isinstance(value, list):
-                    value = ", ".join([v.get("v", str(v)) if isinstance(v, dict) else str(v) for v in value])
-
-                if "身高" in key or "height" in key:
-                    height = str(value)
-                elif "体重" in key or "weight" in key:
-                    weight = str(value)
-                elif "bwh" in key or "三围" in key:
-                    bust = str(value)
-                elif "年齢" in key or "年龄" in key or "age" in key:
-                    age = str(value)
-
-        return GameCharacter(
-            name=name,
-            name_jp=None,
-            cv=cv,
-            summary=summary[:500] if summary else None,  # Limit summary length
-            image_url=image_url,
-            role=role,
-            gender=gender_str,
-            blood_type=blood_type,
-            birth_year=birth_year,
-            birth_month=birth_month,
-            birth_day=birth_day,
-            height=height,
-            weight=weight,
-            bust=bust,
-            age=age,  # Pass parsed age
-            source_id=str(detail.get("id")),
-            source="bangumi"
-        )
-
-    def _map_to_character(self, char_rel: dict) -> GameCharacter:
-        """Map Bangumi character relation data to GameCharacter."""
-        # char_rel contains: id, type, relation, actors[], name (from character itself)
-        # The API returns character info directly in the relation object
-
-        # Get character name
-        name = char_rel.get("name", "")
-
-        # Get relation type (主角, 配角, etc.)
-        relation = char_rel.get("relation", "")
-        role = self._map_relation_to_role(relation)
-
-        # Get actors/CV info
-        actors = char_rel.get("actors", [])
-        cv = None
-        if actors:
-            # Get first actor's name
-            cv_names = [a.get("name") for a in actors if a.get("name")]
-            cv = cv_names[0] if cv_names else None
-
-        # Get character images
-        images = char_rel.get("images", {}) or {}
-        image_url = images.get("medium", "") or images.get("small", "") or images.get("grid", "")
-
-        # Summary is not available in the relation endpoint, would need separate character fetch
-        # For now, we leave it empty or could do another API call
-
-        return GameCharacter(
-            name=name,
-            name_jp=None,  # Bangumi doesn't separate Japanese name in this endpoint
-            cv=cv,
-            summary=None,  # Would require additional API call to /characters/{id}
-            image_url=image_url,
-            role=role
-        )
-
-    def _map_relation_to_role(self, relation: str) -> str:
-        """Map Bangumi relation type to standardized role."""
-        relation_map = {
-            "主角": "main",
-            "配角": "side",
-            "客串": "appears"
-        }
-        return relation_map.get(relation, relation)
-
-    def _map_subject_to_metadata(self, subject: dict) -> GameMetadata:
-        # Extract developer from infobox if available
-        developer = "Unknown"
-        infobox = subject.get("infobox", [])
-        if isinstance(infobox, list):
-            for item in infobox:
-                key = item.get("key", "")
-                if "开发" in key or "Developer" in key:
-                    val = item.get("value")
-                    if isinstance(val, list): # Sometimes it's a list
-                         developer = ", ".join([v.get("v", "") for v in val if isinstance(v, dict)]) or str(val)
+    @staticmethod
+    def _infobox_values(subject: Dict[str, Any]) -> Dict[str, str]:
+        result: Dict[str, str] = {}
+        for item in subject.get("infobox") or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "").strip()
+            value = item.get("value")
+            if isinstance(value, list):
+                parts = []
+                for entry in value:
+                    if isinstance(entry, dict):
+                        text = entry.get("v") or entry.get("k")
                     else:
-                        developer = str(val)
-                    break
+                        text = entry
+                    if text:
+                        parts.append(str(text))
+                value = ", ".join(parts)
+            if key and value not in (None, ""):
+                result[key] = str(value)
+        return result
 
-        # Images
-        images = subject.get("images", {}) or {}
-        cover_url = images.get("medium", "") or images.get("common", "") or images.get("large", "")
+    @classmethod
+    def _find_infobox_value(
+        cls,
+        subject: Dict[str, Any],
+        candidates: tuple,
+    ) -> str:
+        for key, value in cls._infobox_values(subject).items():
+            lowered = key.casefold()
+            if any(candidate.casefold() in lowered for candidate in candidates):
+                return value
+        return ""
 
-        # Rating
-        rating = subject.get("rating", {})
-        score = float(rating.get("score", 0.0))
-
-        # Tags - extract from subject tags array
-        tags = subject.get("tags", [])
-        tag_list = []
-        if isinstance(tags, list):
-            # Sort by count (most popular tags first) and get names
-            sorted_tags = sorted(tags, key=lambda x: x.get("count", 0), reverse=True)
-            tag_list = [t.get("name") for t in sorted_tags[:15] if t.get("name")]
-
-        return GameMetadata(
-            source="Bangumi",
-            source_id=str(subject.get("id")),
-            title=subject.get("name", ""),
-            title_cn=subject.get("name_cn") or None,
-            cover_url=cover_url,
-            developer=developer,
-            release_date=subject.get("date", ""),
-            summary=subject.get("summary", ""),
-            score=score,
-            characters=[],  # Will be populated in get_details
-            tags=tag_list  # Extracted tags
+    def _map_subject_to_metadata(
+        self,
+        subject: Dict[str, Any],
+        *,
+        requested_kind: str,
+    ) -> GameMetadata:
+        images = subject.get("images") or {}
+        rating = subject.get("rating") or {}
+        tags_data = subject.get("tags") or []
+        tags_data = sorted(
+            (tag for tag in tags_data if isinstance(tag, dict)),
+            key=lambda tag: tag.get("count", 0) or 0,
+            reverse=True,
         )
+        aliases = []
+        alias_text = self._find_infobox_value(subject, ("别名", "alias"))
+        if alias_text:
+            aliases = [part.strip() for part in alias_text.replace("；", ",").split(",") if part.strip()]
+
+        developer = self._find_infobox_value(
+            subject,
+            ("开发", "制作", "developer", "发行", "publisher"),
+        )
+        platforms_text = self._find_infobox_value(subject, ("平台", "platform"))
+        platforms = [
+            part.strip()
+            for part in platforms_text.replace("、", ",").replace("/", ",").split(",")
+            if part.strip()
+        ]
+        source_id = str(subject.get("id") or "")
+        score = float(rating.get("score", 0.0) or 0.0)
+        kind = self._media_kind(subject, requested_kind)
+        return GameMetadata(
+            source=self.source_name,
+            source_id=source_id,
+            title=subject.get("name") or "",
+            title_cn=subject.get("name_cn") or None,
+            cover_url=(
+                images.get("large")
+                or images.get("common")
+                or images.get("medium")
+                or ""
+            ),
+            developer=developer,
+            release_date=subject.get("date") or "",
+            summary=subject.get("summary") or "",
+            score=score,
+            tags=[tag.get("name") for tag in tags_data[:20] if tag.get("name")],
+            media_kind=kind,
+            aliases=aliases,
+            platforms=platforms,
+            source_refs={"bangumi": source_id},
+            scores={
+                "bangumi": {
+                    "score": score,
+                    "votes": int(rating.get("total", 0) or 0),
+                    "scale": 10,
+                }
+            },
+            external_urls=[
+                {"label": "Bangumi", "url": f"https://bgm.tv/subject/{source_id}"}
+            ] if source_id else [],
+            content_flags={"nsfw": bool(subject.get("nsfw", False))},
+            field_sources={
+                "title": "bangumi",
+                "title_cn": "bangumi",
+                "summary": "bangumi",
+                "tags": "bangumi",
+                "score": "bangumi",
+            },
+        )
+
+    def _map_to_character(self, item: Dict[str, Any]) -> GameCharacter:
+        images = item.get("images") or {}
+        actors = item.get("actors") or []
+        cv_names = [
+            actor.get("name")
+            for actor in actors
+            if isinstance(actor, dict) and actor.get("name")
+        ]
+        source_id = str(item.get("id") or "")
+        relation = item.get("relation") or ""
+        return GameCharacter(
+            name=item.get("name") or "",
+            cv=", ".join(cv_names) or None,
+            image_url=images.get("large") or images.get("medium") or images.get("grid") or "",
+            role={"主角": "main", "配角": "side", "客串": "appears"}.get(relation, relation),
+            source_id=source_id,
+            source="bangumi",
+            source_refs={"bangumi": source_id} if source_id else {},
+        )
+
+    @staticmethod
+    def _map_staff(items: Any) -> List[Dict[str, Any]]:
+        result = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            result.append({
+                "id": str(item.get("id") or ""),
+                "name": item.get("name") or "",
+                "relation": item.get("relation") or "",
+                "images": item.get("images") or {},
+                "source": "bangumi",
+            })
+        return result
+
+    @staticmethod
+    def _map_relations(items: Any) -> List[Dict[str, Any]]:
+        result = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            result.append({
+                "id": str(item.get("id") or ""),
+                "name": item.get("name_cn") or item.get("name") or "",
+                "name_orig": item.get("name") or "",
+                "relation": item.get("relation") or "",
+                "type": item.get("type"),
+                "source": "bangumi",
+            })
+        return result

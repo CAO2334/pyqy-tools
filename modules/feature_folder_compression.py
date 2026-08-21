@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .config_manager import StateManager
+from .shell_gateway import ShellGateway
 
 
 MODE_DISK_ZIP = "disk_zip"
@@ -115,8 +116,10 @@ class Worker(QObject):
         self._is_running = False
         self._stop_event = threading.Event()
         self._pool = QThreadPool()
+        # Leave headroom for the GUI, Explorer and the filesystem cache.
         self._cpu_count = max(1, os.cpu_count() or 1)
-        self._pool.setMaxThreadCount(self._cpu_count)
+        self._safe_thread_count = min(4, max(1, self._cpu_count - 1))
+        self._pool.setMaxThreadCount(self._safe_thread_count)
         self._task_signal_refs = []
         self._total_tasks = 0
         self._completed_tasks = 0
@@ -159,9 +162,9 @@ class Worker(QObject):
 
         if compression_mode == MODE_DISK_ZIP:
             # 磁盘模式受 IO 约束，适当降低并发可减少抖动。
-            self._pool.setMaxThreadCount(min(4, self._cpu_count))
+            self._pool.setMaxThreadCount(self._safe_thread_count)
         else:
-            self._pool.setMaxThreadCount(self._cpu_count)
+            self._pool.setMaxThreadCount(self._safe_thread_count)
 
         mode_name = "真实 ZIP" if compression_mode == MODE_DISK_ZIP else "流式压缩统计"
         self._total_tasks = len(subfolders)
@@ -662,16 +665,11 @@ class FeatureFolderCompressionWidget(QWidget):
             if not os.path.isdir(folder_path):
                 self.update_status("路径不存在，无法打开。")
                 return
-            try:
-                if os.name == "nt" and hasattr(os, "startfile"):
-                    os.startfile(folder_path)
-                elif sys.platform == "darwin":
-                    subprocess.run(["open", folder_path], check=False)
-                else:
-                    subprocess.run(["xdg-open", folder_path], check=False)
+            if ShellGateway.open_folder(folder_path):
                 self.update_status("已打开文件夹。")
-            except Exception as exc:
-                self.update_status(f"打开文件夹失败: {exc}")
+            else:
+                QApplication.clipboard().setText(folder_path)
+                self.update_status("Explorer 暂时不可用，路径已复制到剪贴板。")
 
 
 def get_feature():
@@ -679,6 +677,6 @@ def get_feature():
         "name": FeatureFolderCompressionWidget.feature_name,
         "widget": FeatureFolderCompressionWidget,
         "category": "工具集",
-        "icon": "",
+        "icon": "assets/icons/folder_compression.png",
     }
 

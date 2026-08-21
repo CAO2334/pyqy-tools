@@ -40,7 +40,7 @@ def get_feature():
         "name": "备忘录",
         "widget": MemoWidget,
         "category": "工具集",
-        "icon": "",
+        "icon": "assets/icons/memo.png",
     }
 
 

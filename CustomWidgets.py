@@ -3,6 +3,7 @@ from PyQt6.QtWidgets import (QFrame, QVBoxLayout, QHBoxLayout, QLabel, QWidget,
                              QGraphicsDropShadowEffect)
 from PyQt6.QtGui import QPixmap, QMouseEvent, QColor
 from PyQt6.QtCore import Qt, pyqtSignal
+from IconFallbacks import fallback_icon_text
 
 
 class CategoryButton(QFrame):
@@ -34,6 +35,13 @@ class CategoryButton(QFrame):
         if not pixmap.isNull():
              icon_label.setPixmap(pixmap.scaled(24, 24, Qt.AspectRatioMode.KeepAspectRatio,
                                                        Qt.TransformationMode.SmoothTransformation))
+        else:
+            icon_label.setText(fallback_icon_text(text, category=True))
+            icon_label.setStyleSheet(
+                'font-family: "Segoe UI Emoji", "Microsoft YaHei"; font-size: 18px;'
+            )
+        icon_label.setFixedWidth(28)
+        icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         # 字体加粗一点 - 保存引用以便后续更新颜色
         self.text_label = QLabel(text)
@@ -81,6 +89,12 @@ class FeatureButton(QFrame):
         if not pixmap.isNull():
             icon_label.setPixmap(
                 pixmap.scaled(48, 48, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        else:
+            icon_label.setText(fallback_icon_text(text))
+            icon_label.setStyleSheet(
+                'font-family: "Segoe UI Emoji", "Microsoft YaHei"; font-size: 32px;'
+            )
+        icon_label.setMinimumSize(48, 48)
         icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         text_label = QLabel(text)

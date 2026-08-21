@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
                              QPushButton, QFrame, QScrollArea, QMessageBox,
                              QSystemTrayIcon, QMenu, QSizePolicy)  # Add tray related
 from PyQt6.QtGui import QIcon, QAction
-from PyQt6.QtCore import Qt, QThread
+from PyQt6.QtCore import Qt, QThread, QTimer
 from CustomWidgets import FeatureButton, CategoryButton
 from modules.config_manager import ConfigManager
 from modules.settings_dialog import GlobalSettingsDialog
@@ -148,6 +148,8 @@ class MainWindow(QMainWindow):
         self.open_tab_sequence = []  # 视觉顺序（从左到右）
         self.open_tab_lru = []  # 最近使用顺序（末尾最新）
         self.feature_info_by_widget = {}
+        self._pending_feature_closes = set()
+        self._close_poll_scheduled = False
 
         self._setup_ui()
         self.max_open_tabs = self._get_max_open_tabs()
@@ -290,7 +292,8 @@ class MainWindow(QMainWindow):
 
     def _quit_application(self):
         """Quit the application completely."""
-        self._close_all_feature_tabs()
+        if not self._close_all_feature_tabs():
+            return
         # Hide tray icon before quitting
         if self.tray_icon:
             self.tray_icon.hide()
@@ -308,7 +311,9 @@ class MainWindow(QMainWindow):
         action = self.config_manager.get("close_action", "minimize_to_tray")
 
         if action == "exit":
-            self._close_all_feature_tabs()
+            if not self._close_all_feature_tabs():
+                event.ignore()
+                return
             if self.tray_icon:  # <-- 修改点
                 self.tray_icon.hide()
             event.accept()
@@ -333,7 +338,9 @@ class MainWindow(QMainWindow):
                     self.tray_icon.showMessage("应用已最小化", "已最小化到托盘",
                                                QSystemTrayIcon.MessageIcon.Information, 1000)
             elif clicked_button == btn_exit:
-                self._close_all_feature_tabs()
+                if not self._close_all_feature_tabs():
+                    event.ignore()
+                    return
                 if self.tray_icon:  # <-- 修改点
                     self.tray_icon.hide()
                 event.accept()
@@ -674,45 +681,128 @@ class MainWindow(QMainWindow):
         for cls in list(targets):
             self._close_feature_tab(cls)
 
-    def _release_widget_resources(self, widget_instance):
-        """尽量停止模块中的后台线程/任务，减少关闭页签后的资源占用。"""
-        stop_methods = ("stop_task", "stop_scan", "stop", "cancel", "shutdown", "cleanup")
-        for method_name in stop_methods:
-            method = getattr(widget_instance, method_name, None)
-            if callable(method):
-                try:
-                    method()
-                except Exception:
-                    pass
+    @staticmethod
+    def _owned_threads(widget_instance):
+        """Return QThread objects owned by a feature without touching private workers."""
+        found = []
+        seen = set()
+
+        def visit(value):
+            if id(value) in seen:
+                return
+            seen.add(id(value))
+            if isinstance(value, QThread):
+                found.append(value)
+                return
+            if isinstance(value, dict):
+                for item in value.values():
+                    visit(item)
+            elif isinstance(value, (list, tuple, set)):
+                for item in value:
+                    visit(item)
 
         for value in getattr(widget_instance, "__dict__", {}).values():
-            if isinstance(value, QThread):
-                try:
-                    if value.isRunning():
-                        value.requestInterruption()
-                        value.quit()
-                        value.wait(800)
-                except Exception:
-                    pass
-            else:
-                stop_method = getattr(value, "stop", None)
-                if callable(stop_method):
-                    try:
-                        stop_method()
-                    except Exception:
-                        pass
+            visit(value)
+        # Threads are often parented to the widget without being exposed in a
+        # simple attribute (for example through a helper QObject). Include Qt's
+        # child-object list so those threads are also stopped before deletion.
+        try:
+            for thread in widget_instance.findChildren(QThread):
+                visit(thread)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+        return found
 
-    def _close_feature_tab(self, widget_class):
+    @classmethod
+    def _running_owned_threads(cls, widget_instance):
+        running = []
+        for thread in cls._owned_threads(widget_instance):
+            try:
+                if thread.isRunning():
+                    running.append(thread)
+            except RuntimeError:
+                # A thread already deleted by Qt cannot be running.
+                continue
+        return running
+
+    def _release_widget_resources(self, widget_instance):
+        """Request shutdown without blocking or deleting a running QThread.
+
+        Feature widgets are responsible for cancelling their own workers.  The
+        main window only requests interruption/quit and waits asynchronously;
+        this avoids the previous ``wait(800)`` followed by ``deleteLater`` race.
+        """
+        stop_method = None
+        for method_name in ("request_stop", "stop_task", "stop_scan", "stop", "cancel"):
+            candidate = getattr(widget_instance, method_name, None)
+            if callable(candidate):
+                stop_method = candidate
+                break
+        if stop_method is not None:
+            try:
+                stop_method()
+            except Exception:
+                pass
+
+        cleanup = getattr(widget_instance, "cleanup", None)
+        if callable(cleanup):
+            try:
+                cleanup()
+            except Exception:
+                pass
+
+        for thread in self._owned_threads(widget_instance):
+            try:
+                if thread.isRunning():
+                    thread.requestInterruption()
+                    thread.quit()
+            except RuntimeError:
+                continue
+
+        return not self._running_owned_threads(widget_instance)
+
+    def _schedule_pending_feature_close_poll(self):
+        if self._close_poll_scheduled:
+            return
+        self._close_poll_scheduled = True
+        QTimer.singleShot(150, self._poll_pending_feature_closes)
+
+    def _poll_pending_feature_closes(self):
+        self._close_poll_scheduled = False
+        pending = list(self._pending_feature_closes)
+        for widget_class in pending:
+            widget_instance = self.stacked_widget_map.get(widget_class)
+            if widget_instance is None:
+                self._pending_feature_closes.discard(widget_class)
+                continue
+            if self._running_owned_threads(widget_instance):
+                continue
+            self._pending_feature_closes.discard(widget_class)
+            self._close_feature_tab(widget_class, force=True, check_can_close=False)
+        if self._pending_feature_closes:
+            self._schedule_pending_feature_close_poll()
+
+    def _close_feature_tab(self, widget_class, force=False, check_can_close=True):
         if widget_class not in self.open_feature_tabs:
-            return
-        if self._is_feature_tab_pinned(widget_class):
-            return
+            return True
+        if self._is_feature_tab_pinned(widget_class) and not force:
+            return False
 
-        widget_instance = self.stacked_widget_map.pop(widget_class, None)
+        widget_instance = self.stacked_widget_map.get(widget_class)
+        if widget_instance is not None and check_can_close:
+            can_close = getattr(widget_instance, "can_close", None)
+            if callable(can_close) and not can_close():
+                return False
+
+        widget_instance = self.stacked_widget_map.get(widget_class)
         active_closing = widget_instance is not None and self.stacked_widget.currentWidget() is widget_instance
 
         if widget_instance is not None:
-            self._release_widget_resources(widget_instance)
+            if not self._release_widget_resources(widget_instance):
+                self._pending_feature_closes.add(widget_class)
+                self._schedule_pending_feature_close_poll()
+                return False
+            self.stacked_widget_map.pop(widget_class, None)
             self.stacked_widget.removeWidget(widget_instance)
             widget_instance.deleteLater()
 
@@ -730,10 +820,22 @@ class MainWindow(QMainWindow):
 
         if active_closing:
             self._back_to_dashboard()
+        return True
 
     def _close_all_feature_tabs(self):
-        for widget_class in list(self.open_feature_tabs.keys()):
-            self._close_feature_tab(widget_class)
+        targets = list(self.open_feature_tabs.keys())
+        # 先完成所有关闭许可检查，避免用户取消退出时只关闭了一部分标签页。
+        for widget_class in targets:
+            widget_instance = self.stacked_widget_map.get(widget_class)
+            can_close = getattr(widget_instance, "can_close", None)
+            if callable(can_close) and not can_close():
+                return False
+
+        all_closed = True
+        for widget_class in targets:
+            if not self._close_feature_tab(widget_class, force=True, check_can_close=False):
+                all_closed = False
+        return all_closed and not self.open_feature_tabs
 
     def _load_modules(self):
         modules_dir = resource_path('modules')

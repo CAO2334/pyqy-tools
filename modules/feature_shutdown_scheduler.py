@@ -30,7 +30,7 @@ def get_feature():
         "name": "定时关机",
         "widget": FeatureShutdownSchedulerWidget,
         "category": "系统管理",
-        "icon": "",
+        "icon": "assets/icons/shutdown_scheduler.png",
         "pinned_tab": True,
     }
 

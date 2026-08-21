@@ -22,6 +22,7 @@ ANIPIC_CACHE_DIR = os.path.join(CACHE_DIR, 'anipic')
 ANITABI_CACHE_DIR = os.path.join(CACHE_DIR, 'anitabi')
 CALENDAR_CACHE_DIR = os.path.join(CACHE_DIR, 'calendar')
 STATE_FILE = os.path.join(CONFIG_DIR, 'state.json')
+LAUNCHER_CONFIG_FILE = os.path.join(CONFIG_DIR, 'launcher_apps.json')
 APP_CONFIG_FILE = os.path.join(CACHE_DIR, 'config.json')
 
 

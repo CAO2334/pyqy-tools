@@ -43,6 +43,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import QUrl
 
 from .config_manager import DATA_DIR
+from .shell_gateway import ShellGateway
 
 try:
     import psutil
@@ -72,7 +73,7 @@ def get_feature():
         "name": "AI训练前端",
         "widget": FeatureAITrainerWidget,
         "category": "工具集",
-        "icon": "",
+        "icon": "assets/icons/ai_trainer.png",
     }
 
 
@@ -1490,6 +1491,10 @@ class FeatureAITrainerWidget(QWidget):
     def closeEvent(self, event):
         self._stop_comparison_scan(teardown=True)
         self._stop_tensorboard_process()
+        if self._comparison_scan_thread is not None and self._comparison_scan_thread.isRunning():
+            event.ignore()
+            QTimer.singleShot(150, self.close)
+            return
         super().closeEvent(event)
 
     def _setup_worker_thread(self):
@@ -1554,6 +1559,7 @@ class FeatureAITrainerWidget(QWidget):
         self.trigger_compare_scan.connect(self._comparison_scan_worker.scan)
         self.trigger_compare_stop.connect(self._comparison_scan_worker.stop)
         self._comparison_scan_thread.finished.connect(self._comparison_scan_thread.deleteLater)
+        self._comparison_scan_thread.finished.connect(self._on_comparison_scan_thread_finished)
         self.destroyed.connect(self._comparison_scan_thread.quit)
         self._comparison_scan_thread.start()
 
@@ -1700,7 +1706,8 @@ class FeatureAITrainerWidget(QWidget):
         if self._tb_process and self._tb_process.poll() is None:
             try:
                 self._tb_process.terminate()
-                self._tb_process.wait(timeout=2)
+                if self._tb_process.poll() is None:
+                    self._tb_process.kill()
             except Exception:
                 try:
                     self._tb_process.kill()
@@ -2725,7 +2732,8 @@ class FeatureAITrainerWidget(QWidget):
                     self.bottom_tabs.setCurrentIndex(2)
         elif chosen == act_show:
             show_path = path if os.path.isdir(path) else os.path.dirname(path)
-            QDesktopServices.openUrl(QUrl.fromLocalFile(show_path))
+            if not ShellGateway.open_folder(show_path):
+                QMessageBox.warning(self, "打开失败", f"无法打开文件夹：\n{show_path}")
 
     def _on_feature_panel_changed(self, _idx):
         if not hasattr(self, "feature_panel_combo") or not hasattr(self, "bottom_tabs"):
@@ -2808,7 +2816,8 @@ class FeatureAITrainerWidget(QWidget):
         self._set_status(f"实验对比刷新完成，共 {len(rows)} 条记录。")
 
     def _on_comparison_scan_thread_finished(self):
-        pass
+        self._comparison_scan_thread = None
+        self._comparison_scan_worker = None
 
     def _stop_comparison_scan(self, teardown=False):
         if self._comparison_scan_worker is not None:
@@ -2818,12 +2827,10 @@ class FeatureAITrainerWidget(QWidget):
                 pass
         if teardown and self._comparison_scan_thread is not None:
             try:
+                self._comparison_scan_thread.requestInterruption()
                 self._comparison_scan_thread.quit()
-                self._comparison_scan_thread.wait(500)
             except Exception:
                 pass
-            self._comparison_scan_thread = None
-            self._comparison_scan_worker = None
         self._comparison_scan_in_progress = False
 
     def _selected_comparison_run_dir(self):
@@ -2850,7 +2857,8 @@ class FeatureAITrainerWidget(QWidget):
         act_tb = menu.addAction("在 TensorBoard 中单独查看")
         chosen = menu.exec(self.comparison_table.viewport().mapToGlobal(pos))
         if chosen == act_open:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(run_dir))
+            if not ShellGateway.open_folder(run_dir):
+                QMessageBox.warning(self, "打开失败", f"无法打开日志目录：\n{run_dir}")
         elif chosen == act_tb:
             self._start_tensorboard(run_dir)
 
@@ -3049,7 +3057,8 @@ class FeatureAITrainerWidget(QWidget):
 
     def _open_preview_dir(self):
         os.makedirs(AI_PREVIEW_DIR, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(AI_PREVIEW_DIR))
+        if not ShellGateway.open_folder(AI_PREVIEW_DIR):
+            QMessageBox.warning(self, "打开失败", f"无法打开预览目录：\n{AI_PREVIEW_DIR}")
 
     def _apply_preset(self):
         preset = self.preset_combo.currentData()

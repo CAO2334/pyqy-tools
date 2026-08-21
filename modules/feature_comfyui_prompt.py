@@ -31,7 +31,7 @@ def get_feature():
         "name": "ComfyUI 提示词转换",
         "widget": ComfyuiPromptWidget,
         "category": "工具集",
-        "icon": "",
+        "icon": "assets/icons/comfyui_prompt.png",
     }
 
 

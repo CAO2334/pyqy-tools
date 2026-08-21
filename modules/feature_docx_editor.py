@@ -1,11 +1,13 @@
 import os
 import re
 import uuid
-import traceback
 import base64
+import binascii
+import logging
+import tempfile
+import zipfile
 from io import BytesIO
 
-import datetime
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
                              QFileDialog, QTextEdit, QMessageBox, QInputDialog,
                              QColorDialog, QComboBox, QProgressBar, QLabel, QLineEdit, QCheckBox)
@@ -18,6 +20,13 @@ from .config_manager import DATA_DIR
 
 # Lazy load docx and requests
 from PyQt6.QtCore import QSettings
+
+logger = logging.getLogger(__name__)
+
+
+class DocxSaveError(RuntimeError):
+    """文档内容无法完整写入时抛出，避免把不完整文件报告为成功。"""
+
 
 # --- 新增：清洗非法 XML 字符，防止保存崩溃 ---
 def sanitize_for_xml(text):
@@ -40,6 +49,96 @@ def sanitize_for_xml(text):
     text = re.sub(r'[\ud800-\udfff\ufffe\uffff]', '', text)
 
     return text
+
+
+def should_move_paste_to_document_end(save_mark_position, cursor_position, has_selection, selection_start):
+    """粘贴应尊重当前光标/选区位置，保存线不应把内容强制挪到文末。"""
+    return False
+
+
+def atomic_save_docx(document, file_path):
+    """先写入同目录临时文件并校验，再原子替换目标文件。"""
+    target_path = os.path.abspath(os.fspath(file_path))
+    target_dir = os.path.dirname(target_path)
+    if not os.path.isdir(target_dir):
+        raise OSError(f"保存目录不存在: {target_dir}")
+
+    fd, temp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(target_path)}.",
+        suffix=".tmp",
+        dir=target_dir,
+    )
+    os.close(fd)
+    try:
+        document.save(temp_path)
+        with zipfile.ZipFile(temp_path, "r") as archive:
+            members = set(archive.namelist())
+            required_members = {"[Content_Types].xml", "word/document.xml"}
+            missing_members = required_members - members
+            if missing_members:
+                missing_text = ", ".join(sorted(missing_members))
+                raise DocxSaveError(f"生成的 DOCX 缺少必要内容: {missing_text}")
+        with open(temp_path, "r+b") as saved_file:
+            saved_file.flush()
+            os.fsync(saved_file.fileno())
+        os.replace(temp_path, target_path)
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                logger.warning("无法清理保存临时文件: %s", temp_path, exc_info=True)
+
+
+def get_docx_table_layout(table):
+    """返回 DOCX 表格的锚点单元格布局，兼容 python-docx 1.2.x。"""
+    try:
+        from docx.table import _Cell
+    except ImportError as exc:
+        raise ImportError("python-docx module not found") from exc
+
+    raw_rows = []
+    column_count = 0
+    for tr in table._tbl.tr_lst:
+        column = 0
+        placements = {}
+        for tc in tr.tc_lst:
+            tc_pr = tc.tcPr
+            grid_span = tc_pr.gridSpan if tc_pr is not None else None
+            colspan = max(1, int(grid_span.val)) if grid_span is not None and grid_span.val else 1
+            vmerge = tc_pr.vMerge if tc_pr is not None else None
+            merge_value = str(vmerge.val) if vmerge is not None and vmerge.val is not None else None
+            placements[column] = {
+                "tc": tc,
+                "colspan": colspan,
+                "vmerge": merge_value,
+            }
+            column += colspan
+        raw_rows.append(placements)
+        column_count = max(column_count, column)
+
+    anchors = []
+    for row_index, placements in enumerate(raw_rows):
+        for column, placement in placements.items():
+            if placement["vmerge"] == "continue":
+                continue
+            rowspan = 1
+            if placement["vmerge"] == "restart":
+                for next_row in range(row_index + 1, len(raw_rows)):
+                    continuation = raw_rows[next_row].get(column)
+                    if continuation is None or continuation["vmerge"] != "continue":
+                        break
+                    rowspan += 1
+            cell = _Cell(placement["tc"], table)
+            anchors.append({
+                "row": row_index,
+                "column": column,
+                "rowspan": rowspan,
+                "colspan": placement["colspan"],
+                "text": cell.text or "",
+            })
+
+    return len(raw_rows), column_count, anchors
 
 
 class StateManager:
@@ -89,7 +188,7 @@ class PasteableTextEdit(QTextEdit):
                 ('http', '127.0.0.1', 8000): HTTPBasicAuth('user', 'password'),
                 ('http', 'localhost', 8000): HTTPBasicAuth('user', 'password')
             }
-        except Exception:
+        except ImportError:
             self.auth_cache = {}
         # 用固定位置记录保存线，避免 QTextCursor 随编辑漂移
         self.save_mark_position = None
@@ -106,52 +205,71 @@ class PasteableTextEdit(QTextEdit):
             return True
         return super().canInsertFromMimeData(source)
 
-    def _ensure_paste_starts_at_line_start(self):
-        """粘贴前将光标移动到新行行首，避免内容接在当前行中间。"""
+    def _cursor_for_paste_on_next_line(self):
+        """以当前光标为锚点，新建下一行并返回粘贴游标。"""
         cursor = self.textCursor()
-        # 若光标/选区在保存线之前，自动跳到文末，确保新内容不会插到旧保存线之上
-        selection_before_mark = cursor.hasSelection() and (
-            cursor.selectionStart() <= (self.save_mark_position if self.save_mark_position is not None else -1)
-        )
-        if self.save_mark_position is not None and (
-            cursor.position() <= self.save_mark_position or selection_before_mark
-        ):
-            cursor.movePosition(QTextCursor.MoveOperation.End)
-            cursor.clearSelection()
-            self.setTextCursor(cursor)
-            cursor = self.textCursor()
-        # 有选区时尊重原有替换行为，不额外插入换行
         if cursor.hasSelection():
-            return
-        if cursor.position() > 0 and cursor.positionInBlock() != 0:
-            cursor.insertBlock()
-            self.setTextCursor(cursor)
+            cursor.removeSelectedText()
+        cursor.insertBlock()
+        self.setTextCursor(cursor)
+        return cursor
 
     def insertFromMimeData(self, source):
         try:
-            print("=" * 40)
-            print("Debug: insertFromMimeData called")
-            print(f"Debug: MimeData Formats: {source.formats()}")
+            logger.debug("开始处理粘贴数据，格式: %s", source.formats())
+            if source is None:
+                return
 
-            # 统一处理：粘贴内容自动从新行行首开始
-            if source and (source.hasText() or source.hasHtml() or source.hasImage() or source.hasUrls()):
-                self._ensure_paste_starts_at_line_start()
+            # 始终以用户当前光标/选区为锚点，先在原位置向下新建一行，
+            # 再插入剪贴板内容。即使位于文章中间，也只会拆分当前位置，
+            # 不会跳转或追加到文档末尾。
+            paste_cursor = self._cursor_for_paste_on_next_line()
 
             # 优先处理图片数据 (单一图片复制的情况)
             if source.hasImage():
-                print("Debug: Source has image (Native)")
-                image = QImage(source.imageData())
+                logger.debug("粘贴数据包含原生图片")
+                image_data = source.imageData()
+                if isinstance(image_data, QImage):
+                    image = QImage(image_data)
+                elif hasattr(image_data, "toImage"):
+                    image = image_data.toImage()
+                else:
+                    image = QImage()
                 if not image.isNull():
-                    self._insert_image(image)
+                    self._insert_image(image, cursor=paste_cursor)
                     return
-            else:
-                print("Debug: Source.hasImage() is False")
+
+            # Windows 资源管理器复制图片文件时，剪贴板通常只包含 file URL，
+            # 不会设置 hasImage()。将本地图片按图片插入，而不是粘贴成路径文字。
+            if source.hasUrls():
+                local_images = []
+                for url in source.urls():
+                    if not url.isLocalFile():
+                        continue
+                    image = QImage(url.toLocalFile())
+                    if not image.isNull():
+                        local_images.append(image)
+                if local_images:
+                    paste_cursor.beginEditBlock()
+                    try:
+                        for index, image in enumerate(local_images):
+                            if index:
+                                paste_cursor.insertBlock()
+                            self._insert_image(
+                                image,
+                                cursor=paste_cursor,
+                                manage_edit_block=False,
+                            )
+                    finally:
+                        paste_cursor.endEditBlock()
+                    self.setTextCursor(paste_cursor)
+                    self.ensureCursorVisible()
+                    return
 
             # 处理 HTML (网页复制的富文本，可能包含文字+图片)
             if source.hasHtml():
-                print("Debug: Source has HTML")
+                logger.debug("粘贴数据包含 HTML")
                 html = source.html()
-                # print(f"Debug: HTML preview: {html[:200]}...")
 
                 # --- 1. 格式清洗 (去除背景色、各种无关样式) ---
                 html = re.sub(r'\s+style\s*=\s*("[^"]*"|\'[^\']*\')', '', html, flags=re.IGNORECASE | re.DOTALL)
@@ -174,7 +292,7 @@ class PasteableTextEdit(QTextEdit):
                             # 简单的过滤：如果 candidate 不是 base64 或者是较长的 URL，则认为是真实地址
                             if candidate and not candidate.startswith("data:image/gif;base64"):
                                 real_src = candidate
-                                print(f"Debug: Detected lazy loading attribute '{attr}', using value: {real_src}")
+                                logger.debug("使用图片懒加载属性 %s", attr)
                                 break
 
                     # 尝试提取 src 属性（支持双引号和单引号）
@@ -186,10 +304,8 @@ class PasteableTextEdit(QTextEdit):
                     # 如果找到了 lazy load 的地址，就用它；否则用 src
                     src = real_src if real_src else src_match.group(2)
 
-                    print(f"Debug: Found image src: {src}")
-
                     if src.startswith("blob:") or src.startswith("file:"):
-                        print("Debug: Skipping blob/file protocol")
+                        logger.debug("跳过无法嵌入的图片协议: %s", src.split(":", 1)[0])
                         return full_tag
 
                     if src.startswith("data:"):
@@ -205,11 +321,11 @@ class PasteableTextEdit(QTextEdit):
                                     width_attr = ""
                                     if image.width() > 600:
                                         width_attr = ' width="600"'
-                                    print(f"Debug: Base64 image cached as {name}")
+                                    logger.debug("已缓存粘贴的 Base64 图片: %s", name)
                                     return f'<img src="{name}"{width_attr}>'
                             return ""
-                        except Exception as e:
-                            print(f"Debug: Base64 error: {e}")
+                        except (ValueError, binascii.Error):
+                            logger.warning("无法解析粘贴的 Base64 图片", exc_info=True)
                             return ""
 
                     # 非 data: 远程图片不在 UI 线程下载，保留原始标签避免粘贴卡死
@@ -234,40 +350,40 @@ class PasteableTextEdit(QTextEdit):
                 # 但 re 不支持平衡组。
                 # 简单的非贪婪匹配应该足够处理绝大多数情况
 
-                print("Debug: Starting regex substitution for images...")
-                # 使用findall先看一下有多少个匹配，帮助调试
-                matches = re.findall(r'<img\s+[^>]+?>', html, flags=re.IGNORECASE | re.DOTALL)
-                print(f"Debug: Found {len(matches)} image tags to process.")
-
                 html = re.sub(r'<img\s+[^>]+?>', replace_img_tag, html, flags=re.IGNORECASE | re.DOTALL)
 
-                print("Debug: Inserting cleaned HTML")
                 if re.search(r"<\s*table\b", html, flags=re.IGNORECASE):
-                    self._insert_html_with_tables(html)
+                    self._insert_html_with_tables(html, cursor=paste_cursor)
                 else:
-                    self.insertHtml(html)
+                    paste_cursor.insertHtml(html)
+                    self.setTextCursor(paste_cursor)
+                    self.ensureCursorVisible()
                 return
 
-            print("Debug: Delegating to super().insertFromMimeData")
+            # 父类处理纯文本等普通格式前，恢复粘贴瞬间的游标，保持
+            # QTextEdit 原生的“在当前光标插入/替换选区”行为。
+            self.setTextCursor(paste_cursor)
             super().insertFromMimeData(source)
 
         except Exception as e:
-            print(f"CRITICAL ERROR in insertFromMimeData: {e}")
-            traceback.print_exc()
+            logger.exception("粘贴内容失败")
             QMessageBox.critical(self, "粘贴错误", f"粘贴时发生错误:\n{str(e)}")
             # super().insertFromMimeData(source)
 
-    def _insert_html_with_tables(self, html):
+    def _insert_html_with_tables(self, html, cursor=None):
         """将包含 table 的 HTML 转为 QTextTable，其他节点按 HTML 插入。"""
         try:
             from bs4 import BeautifulSoup
-        except Exception:
-            self.insertHtml(html)
+        except ImportError:
+            target_cursor = QTextCursor(cursor) if cursor is not None else self.textCursor()
+            target_cursor.insertHtml(html)
+            self.setTextCursor(target_cursor)
+            self.ensureCursorVisible()
             return
 
         soup = BeautifulSoup(html or "", "html.parser")
         container = soup.body if soup.body else soup
-        cursor = self.textCursor()
+        cursor = QTextCursor(cursor) if cursor is not None else self.textCursor()
         cursor.beginEditBlock()
         try:
             for node in container.children:
@@ -279,6 +395,7 @@ class PasteableTextEdit(QTextEdit):
                 if text.strip():
                     cursor.insertHtml(text)
             self.setTextCursor(cursor)
+            self.ensureCursorVisible()
         finally:
             cursor.endEditBlock()
 
@@ -298,7 +415,7 @@ class PasteableTextEdit(QTextEdit):
             for cell in cells:
                 try:
                     colspan = max(1, int(cell.get("colspan", 1)))
-                except Exception:
+                except (TypeError, ValueError):
                     colspan = 1
                 count += colspan
             max_cols = max(max_cols, count)
@@ -319,11 +436,11 @@ class PasteableTextEdit(QTextEdit):
 
                 try:
                     row_span = max(1, int(cell.get("rowspan", 1)))
-                except Exception:
+                except (TypeError, ValueError):
                     row_span = 1
                 try:
                     col_span = max(1, int(cell.get("colspan", 1)))
-                except Exception:
+                except (TypeError, ValueError):
                     col_span = 1
 
                 row_span = min(row_span, len(parsed_rows) - r_idx)
@@ -344,24 +461,41 @@ class PasteableTextEdit(QTextEdit):
                         occupied[rr][cc] = True
                 c_idx += col_span
 
-    def _insert_image(self, image):
-        """将 QImage 转换为内部资源并插入"""
+    def _insert_image(self, image, cursor=None, manage_edit_block=True):
+        """将图片资源插入指定光标/选区，并同步编辑器当前光标。"""
+        if image is None or image.isNull():
+            return False
+
+        target_cursor = QTextCursor(cursor) if cursor is not None else self.textCursor()
+        if manage_edit_block:
+            target_cursor.beginEditBlock()
+
         # 生成唯一名称
-        import uuid
         name = f"image_{uuid.uuid4().hex}.png"
+        try:
+            # 缩放图片以适应编辑器宽度。
+            if image.width() > 600:
+                image = image.scaledToWidth(
+                    600,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            self.document().addResource(
+                QTextDocument.ResourceType.ImageResource,
+                QUrl(name),
+                image,
+            )
+            target_cursor.insertImage(name)
+        finally:
+            if manage_edit_block:
+                target_cursor.endEditBlock()
 
-        self.document().addResource(QTextDocument.ResourceType.ImageResource, QUrl(name), image)
-
-        cursor = self.textCursor()
-        image_format = self.document().resource(QTextDocument.ResourceType.ImageResource, QUrl(name))
-
-        # 缩放图片以适应编辑器宽度 (可选，这里简单限制最大宽度)
-        if image.width() > 600:
-            image = image.scaledToWidth(600, Qt.TransformationMode.SmoothTransformation)
-            self.document().addResource(QTextDocument.ResourceType.ImageResource, QUrl(name), image)
-
-        cursor.insertImage(name)
-        # cursor.insertBlock() # 图片后换行
+        # 显式同步游标非常重要：调用方传入的是 QTextCursor 副本，
+        # 不同步会在后续粘贴或复杂文档重排时退回旧位置。
+        if cursor is not None:
+            cursor.setPosition(target_cursor.position())
+        self.setTextCursor(target_cursor)
+        self.ensureCursorVisible()
+        return True
 
     def update_save_mark(self):
         """记录“最后一行非空内容末尾”为已保存位置，并重绘界面。"""
@@ -438,11 +572,8 @@ class PasteableTextEdit(QTextEdit):
                 painter.setPen(Qt.GlobalColor.red)  # 文字也用红色
                 painter.drawText(viewport_width - 150, line_y - 4, "--- 草稿已保存至此 ---")
 
-                # 调试打印，如果你在控制台看到这个，说明代码运行了但你可能没看见线
-                # print(f"Debug: Drawing line at Y={line_y}")
-
-            except Exception as e:
-                print(f"Paint error: {e}")
+            except (RuntimeError, ValueError):
+                logger.debug("保存标记绘制失败", exc_info=True)
 
 
 def save_docx_from_data(data, file_path, progress_callback=None):
@@ -452,8 +583,7 @@ def save_docx_from_data(data, file_path, progress_callback=None):
     """
     try:
         import docx
-        from docx.shared import Pt, RGBColor, Inches
-        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.shared import RGBColor, Inches
         from docx.oxml.ns import qn
 
         # 【关键修改】必须用 from ... import ...
@@ -464,59 +594,72 @@ def save_docx_from_data(data, file_path, progress_callback=None):
 
     doc = docx.Document()
     now = datetime.now()
-    doc.core_properties.created = datetime.now()
-    doc.core_properties.modified = datetime.now()
+    doc.core_properties.created = now
+    doc.core_properties.modified = now
     doc.core_properties.last_modified_by = "Docx Editor" # 可选：设置最后修改人
     total_blocks = len(data)
+    image_bytes_cache = {}
 
-    def append_paragraph_items(paragraph, items):
-        for item in items:
-            try:  # 单个元素出错不影响整体保存
-                if item.get('type') == 'image':
-                    img_bytes = None
-                    if 'bytes' in item:
-                        img_bytes = item['bytes']
-                    elif 'qimage' in item:
-                        try:
-                            qimage = item['qimage']
-                            if not qimage.isNull():
-                                byte_array = QByteArray()
-                                buffer = QBuffer(byte_array)
-                                buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-                                qimage.save(buffer, 'PNG')
-                                img_bytes = bytes(byte_array.data())
-                        except Exception as e:
-                            print(f"Error encoding image in worker: {e}")
+    def append_paragraph_items(paragraph, items, block_index):
+        for item_index, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise DocxSaveError(f"第 {block_index + 1} 段的第 {item_index + 1} 个元素无效")
 
-                    if img_bytes:
-                        bai = BytesIO(img_bytes)
-                        try:
-                            paragraph.add_run().add_picture(bai, width=Inches(4.0))
-                        except Exception as e:
-                            print(f"Error adding picture to docx: {e}")
-                elif item.get('type') == 'text':
-                    clean_text = sanitize_for_xml(item.get('text', ''))
-                    if not clean_text:
-                        continue
-                    try:
-                        run = paragraph.add_run(clean_text)
-                        if item.get('bold'):
-                            run.bold = True
-                        if item.get('italic'):
-                            run.italic = True
-                        if item.get('underline'):
-                            run.underline = True
-                        run.font.name = 'SimSun'
-                        run._element.rPr.rFonts.set(qn('w:eastAsia'), 'SimSun')
-                        if 'color' in item:
-                            r, g, b = item['color']
-                            run.font.color.rgb = RGBColor(r, g, b)
-                    except ValueError as ve:
-                        print(f"Warning: Skipped text segment due to XML error: {ve}")
-            except Exception as item_err:
-                print(f"Skipping invalid item: {item_err}")
+            item_type = item.get('type')
+            if item_type == 'image':
+                img_bytes = item.get('bytes')
+                cache_key = item.get('cache_key')
+                if not img_bytes and cache_key:
+                    img_bytes = image_bytes_cache.get(cache_key)
+                if not img_bytes and 'qimage' in item:
+                    qimage = item['qimage']
+                    if qimage is None or qimage.isNull():
+                        raise DocxSaveError(f"第 {block_index + 1} 段包含无效图片")
+                    byte_array = QByteArray()
+                    buffer = QBuffer(byte_array)
+                    if not buffer.open(QIODevice.OpenModeFlag.WriteOnly):
+                        raise DocxSaveError(f"第 {block_index + 1} 段的图片缓冲区无法打开")
+                    if not qimage.save(buffer, 'PNG'):
+                        raise DocxSaveError(f"第 {block_index + 1} 段的图片编码失败")
+                    img_bytes = bytes(byte_array.data())
+                    if cache_key:
+                        image_bytes_cache[cache_key] = img_bytes
 
-    def add_table_from_element(table_element):
+                if not img_bytes:
+                    raise DocxSaveError(f"第 {block_index + 1} 段的图片数据为空")
+                try:
+                    paragraph.add_run().add_picture(BytesIO(img_bytes), width=Inches(4.0))
+                except (ValueError, TypeError, OSError) as exc:
+                    raise DocxSaveError(
+                        f"第 {block_index + 1} 段的图片无法写入: {exc}"
+                    ) from exc
+            elif item_type == 'text':
+                clean_text = sanitize_for_xml(item.get('text', ''))
+                if not clean_text:
+                    continue
+                try:
+                    run = paragraph.add_run(clean_text)
+                    if item.get('bold'):
+                        run.bold = True
+                    if item.get('italic'):
+                        run.italic = True
+                    if item.get('underline'):
+                        run.underline = True
+                    run.font.name = 'SimSun'
+                    run._element.rPr.rFonts.set(qn('w:eastAsia'), 'SimSun')
+                    if 'color' in item:
+                        r, g, b = item['color']
+                        run.font.color.rgb = RGBColor(r, g, b)
+                except (ValueError, TypeError) as exc:
+                    raise DocxSaveError(
+                        f"第 {block_index + 1} 段的文本格式无效: {exc}"
+                    ) from exc
+            else:
+                raise DocxSaveError(
+                    f"第 {block_index + 1} 段包含未知元素类型: {item_type!r}"
+                )
+
+    def add_table_from_element(table_element, block_index):
         rows = table_element.get('rows', []) if isinstance(table_element, dict) else []
         if not rows:
             doc.add_paragraph("")
@@ -527,8 +670,6 @@ def save_docx_from_data(data, file_path, progress_callback=None):
             for cell in row or []:
                 if isinstance(cell, dict):
                     col_count += max(1, int(cell.get('colspan', 1)))
-                else:
-                    col_count += 1
             max_cols = max(max_cols, col_count)
 
         table = doc.add_table(rows=len(rows), cols=max_cols)
@@ -541,8 +682,6 @@ def save_docx_from_data(data, file_path, progress_callback=None):
                 if c_idx >= max_cols:
                     break
                 if not isinstance(cell, dict):
-                    occupied[r_idx][c_idx] = True
-                    c_idx += 1
                     continue
                 row_span = max(1, int(cell.get('rowspan', 1)))
                 col_span = max(1, int(cell.get('colspan', 1)))
@@ -555,8 +694,10 @@ def save_docx_from_data(data, file_path, progress_callback=None):
                     target_cell = table.cell(r_idx + row_span - 1, c_idx + col_span - 1)
                     try:
                         anchor_cell.merge(target_cell)
-                    except Exception:
-                        pass
+                    except (ValueError, IndexError) as exc:
+                        raise DocxSaveError(
+                            f"第 {block_index + 1} 个块的合并单元格无效: {exc}"
+                        ) from exc
                 for rr in range(r_idx, r_idx + row_span):
                     for cc in range(c_idx, c_idx + col_span):
                         occupied[rr][cc] = True
@@ -570,22 +711,131 @@ def save_docx_from_data(data, file_path, progress_callback=None):
         if isinstance(element, dict):
             element_type = element.get('type')
             if element_type == 'table':
-                add_table_from_element(element)
+                add_table_from_element(element, i)
                 continue
             if element_type == 'paragraph':
                 paragraph = doc.add_paragraph()
-                append_paragraph_items(paragraph, element.get('items', []))
+                append_paragraph_items(paragraph, element.get('items', []), i)
                 continue
+            raise DocxSaveError(f"第 {i + 1} 个块包含未知类型: {element_type!r}")
 
         # 兼容旧结构：每个元素直接是段落 item 列表
         paragraph = doc.add_paragraph()
         if isinstance(element, list):
-            append_paragraph_items(paragraph, element)
+            append_paragraph_items(paragraph, element, i)
+        else:
+            raise DocxSaveError(f"第 {i + 1} 个块的数据结构无效")
 
     # --- 保存阶段 (90% 到 100%) ---
     if progress_callback: progress_callback.emit(95)
-    doc.save(file_path)
+    atomic_save_docx(doc, file_path)
     if progress_callback: progress_callback.emit(100)
+
+
+class DocxLoadWorker(QThread):
+    """Parse DOCX outside the GUI thread and return only plain Python data."""
+
+    loaded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+    progress = pyqtSignal(int)
+
+    def __init__(self, file_path):
+        super().__init__()
+        self.file_path = os.path.abspath(os.fspath(file_path))
+
+    @staticmethod
+    def _image_rid(run, namespaces):
+        drawing = run.element.find('.//w:drawing', namespaces=namespaces)
+        if drawing is not None:
+            blip = drawing.find('.//a:blip', namespaces=namespaces)
+            if blip is not None:
+                return blip.get(f"{{{namespaces['r']}}}embed")
+        imagedata = run.element.find('.//v:imagedata', namespaces=namespaces)
+        if imagedata is not None:
+            return imagedata.get(f"{{{namespaces['r']}}}id")
+        return None
+
+    def run(self):
+        try:
+            import docx
+            from docx.enum.text import WD_ALIGN_PARAGRAPH
+            from docx.text.paragraph import Paragraph
+            from docx.table import Table
+
+            document = docx.Document(self.file_path)
+            namespaces = {
+                'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main',
+                'a': 'http://schemas.openxmlformats.org/drawingml/2006/main',
+                'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+                'v': 'urn:schemas-microsoft-com:vml',
+            }
+            images = {}
+            for rel in document.part.rels.values():
+                if "image" in rel.target_ref:
+                    try:
+                        images[rel.rId] = bytes(rel.target_part.blob)
+                    except (AttributeError, TypeError, ValueError):
+                        continue
+
+            blocks = []
+            body_children = list(document.element.body.iterchildren())
+            total = max(1, len(body_children))
+            table_index = 0
+            for index, child in enumerate(body_children):
+                if self.isInterruptionRequested():
+                    return
+                tag = str(child.tag).lower()
+                if tag.endswith("}p"):
+                    paragraph = Paragraph(child, document)
+                    items = []
+                    for run in paragraph.runs:
+                        rid = self._image_rid(run, namespaces)
+                        if rid and rid in images:
+                            items.append({"type": "image", "rid": rid})
+                            continue
+                        text = run.text or ""
+                        if not text:
+                            continue
+                        item = {
+                            "type": "text",
+                            "text": text,
+                            "bold": bool(run.bold),
+                            "italic": bool(run.italic),
+                            "underline": bool(run.underline),
+                        }
+                        if paragraph.alignment == WD_ALIGN_PARAGRAPH.CENTER:
+                            item["alignment"] = "center"
+                        elif paragraph.alignment == WD_ALIGN_PARAGRAPH.RIGHT:
+                            item["alignment"] = "right"
+                        elif paragraph.alignment == WD_ALIGN_PARAGRAPH.JUSTIFY:
+                            item["alignment"] = "justify"
+                        try:
+                            if run.font.color and run.font.color.rgb:
+                                item["color"] = str(run.font.color.rgb)
+                        except (AttributeError, ValueError, TypeError):
+                            pass
+                        items.append(item)
+                    blocks.append({"type": "paragraph", "items": items})
+                elif tag.endswith("}tbl"):
+                    table = Table(child, document)
+                    _rows, _columns, cells = get_docx_table_layout(table)
+                    rows = []
+                    for cell in cells:
+                        while len(rows) <= cell["row"]:
+                            rows.append([])
+                        rows[cell["row"]].append({
+                            "text": cell.get("text", ""),
+                            "rowspan": cell.get("rowspan", 1),
+                            "colspan": cell.get("colspan", 1),
+                        })
+                    blocks.append({"type": "table", "rows": rows})
+                    table_index += 1
+                self.progress.emit(int((index + 1) * 100 / total))
+
+            self.loaded.emit({"blocks": blocks, "images": images})
+        except Exception as exc:
+            logger.exception("DOCX 加载失败: %s", self.file_path)
+            self.failed.emit(str(exc) or type(exc).__name__)
 
 
 class DocxSaveWorker(QThread):
@@ -605,9 +855,32 @@ class DocxSaveWorker(QThread):
             self.finished.emit(True, self.file_path)
         except Exception as e:
             msg = str(e)
-            print(f"Worker Save Error: {msg}")
-            traceback.print_exc()
+            logger.exception("DOCX 保存失败: %s", self.file_path)
             self.finished.emit(False, msg)
+
+
+class ImageDownloadWorker(QThread):
+    finished_image = pyqtSignal(object, str)
+
+    def __init__(self, url):
+        super().__init__()
+        self.url = str(url)
+
+    def run(self):
+        try:
+            import requests
+            response = requests.get(
+                self.url,
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=10,
+            )
+            response.raise_for_status()
+            image = QImage.fromData(response.content)
+            if image.isNull():
+                raise ValueError("无法解析图片数据")
+            self.finished_image.emit(image, "")
+        except Exception as exc:
+            self.finished_image.emit(None, str(exc) or type(exc).__name__)
 
 
 class ImageLoaderWorker(QThread):
@@ -635,7 +908,8 @@ class ImageLoaderWorker(QThread):
                 if image.isNull():
                     continue
                 self.image_loaded.emit(rid, image)
-            except Exception:
+            except (RuntimeError, TypeError, ValueError):
+                logger.warning("DOCX 图片解码失败，已跳过一张图片", exc_info=True)
                 continue
         self.finished_loading.emit()
 
@@ -648,6 +922,7 @@ class DocxEditorWidget(QWidget):
         self.manual_save_worker = None
         self.general_save_worker = None
         self.image_loader_worker = None
+        self._image_download_worker = None
         self._stopping_image_loader_workers = []
         self._image_loader_generation = 0
         self.next_chapter_number = 1
@@ -655,12 +930,25 @@ class DocxEditorWidget(QWidget):
         self.last_change_time = time.time()
         self.last_save_time = 0
         self._closing = False
+        self._cleanup_started = False
+        self.docx_load_worker = None
+        self._docx_load_generation = 0
+        self._load_package = None
+        self._load_index = 0
+        self._load_staging_document = None
+        self._load_staging_cursor = None
+        self._load_image_queue = []
+        self._load_queued_rids = set()
 
         self._setup_ui()
 
+        self._word_count_timer = QTimer(self)
+        self._word_count_timer.setSingleShot(True)
+        self._word_count_timer.timeout.connect(self._update_word_count_display)
+
         # 监听内容变化，用于优化自动保存策略
         self.editor.document().contentsChange.connect(self.on_document_changed)
-        self.editor.cursorPositionChanged.connect(self._update_word_count_display)
+        self.editor.cursorPositionChanged.connect(self._schedule_word_count_update)
 
         # 自动保存定时器
         self.autosave_timer = QTimer(self)
@@ -673,8 +961,11 @@ class DocxEditorWidget(QWidget):
         self._status_ready_timer.setSingleShot(True)
         self._status_ready_timer.timeout.connect(self._set_ready_status_safe)
 
-        # 尝试加载上次的草稿
-        self.load_autosave_draft()
+        # 延迟到窗口完成首帧后再恢复草稿，解析本身在后台线程执行。
+        if os.environ.get("APP_SAFE_MODE") != "1":
+            QTimer.singleShot(0, self.load_autosave_draft)
+        else:
+            self.status_label.setText("安全模式：已跳过自动草稿恢复")
 
         self._ensure_python_docx_available()
 
@@ -704,30 +995,99 @@ class DocxEditorWidget(QWidget):
             self.autosave_timer.start(30000)
 
     def closeEvent(self, event):
-        """关闭时尽量清理后台任务，避免窗口长时间卡在关闭状态。"""
-        self._closing = True
-        try:
-            if hasattr(self, "autosave_timer") and self.autosave_timer is not None:
-                self.autosave_timer.stop()
-            if hasattr(self, "_progress_hide_timer"):
-                self._progress_hide_timer.stop()
-            if hasattr(self, "_status_ready_timer"):
-                self._status_ready_timer.stop()
-            self._stop_image_loader_worker(wait_ms=100)
-            for worker_name in ("save_worker", "manual_save_worker", "general_save_worker"):
-                worker = getattr(self, worker_name, None)
-                if worker and worker.isRunning():
-                    try:
-                        worker.finished.disconnect()
-                    except Exception:
-                        pass
-                    try:
-                        worker.progress.disconnect()
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+        """直接关闭组件时也遵守未保存保护和线程清理规则。"""
+        if not self.can_close():
+            event.ignore()
+            return
+        self.cleanup()
+        workers = [self.docx_load_worker, self.image_loader_worker, self._image_download_worker]
+        workers.extend(self._stopping_image_loader_workers)
+        if any(worker is not None and worker.isRunning() for worker in workers):
+            event.ignore()
+            QTimer.singleShot(150, self.close)
+            return
         super().closeEvent(event)
+
+    def _running_save_workers(self):
+        workers = []
+        for worker_name in ("save_worker", "manual_save_worker", "general_save_worker"):
+            worker = getattr(self, worker_name, None)
+            try:
+                if worker is not None and worker.isRunning():
+                    workers.append(worker)
+            except RuntimeError:
+                continue
+        return workers
+
+    def can_close(self):
+        """供主窗口关闭标签页/退出前调用；保存进行中时拒绝销毁组件。"""
+        try:
+            if self.docx_load_worker is not None and self.docx_load_worker.isRunning():
+                self.docx_load_worker.requestInterruption()
+                self.docx_load_worker.quit()
+                return False
+        except RuntimeError:
+            self.docx_load_worker = None
+        if self._running_save_workers():
+            QMessageBox.information(
+                self,
+                "正在保存",
+                "文档仍在保存中。为避免文件损坏，请等待保存完成后再关闭。",
+            )
+            return False
+
+        if self.editor.document().isModified():
+            reply = QMessageBox.question(
+                self,
+                "未保存的修改",
+                "当前文档有尚未导出的修改，关闭后这些修改只可能保留在自动草稿中。\n\n"
+                "确定要关闭吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            return reply == QMessageBox.StandardButton.Yes
+        return True
+
+    def cleanup(self):
+        """停止定时器并请求线程退出；线程由 finished 信号异步回收。"""
+        if self._cleanup_started:
+            return
+        self._cleanup_started = True
+        self._closing = True
+        for timer_name in (
+            "autosave_timer",
+            "_progress_hide_timer",
+            "_status_ready_timer",
+            "_word_count_timer",
+        ):
+            timer = getattr(self, timer_name, None)
+            if timer is not None:
+                timer.stop()
+
+        load_worker = self.docx_load_worker
+        if load_worker is not None:
+            try:
+                if load_worker.isRunning():
+                    load_worker.requestInterruption()
+                    load_worker.quit()
+            except RuntimeError:
+                self.docx_load_worker = None
+
+        image_download_worker = self._image_download_worker
+        if image_download_worker is not None:
+            try:
+                if image_download_worker.isRunning():
+                    image_download_worker.requestInterruption()
+                    image_download_worker.quit()
+            except RuntimeError:
+                self._image_download_worker = None
+
+        self._stop_image_loader_worker(wait_ms=0)
+        for worker in list(self._stopping_image_loader_workers):
+            try:
+                worker.stop()
+            except RuntimeError:
+                logger.debug("图片加载线程已由 Qt 回收")
 
     def _hide_progress_bar_safe(self):
         if self._closing:
@@ -1108,7 +1468,10 @@ class DocxEditorWidget(QWidget):
         painter.end()
         return image
 
-    def _stop_image_loader_worker(self, wait_ms=500):
+    def _stop_image_loader_worker(self, wait_ms=0):
+        # ``QThread.wait`` is intentionally never used here: this method is
+        # called from GUI teardown paths, and even a short wait can deadlock
+        # when the worker is delivering a queued signal back to the editor.
         worker = self.image_loader_worker
         self.image_loader_worker = None
         self._image_loader_generation += 1
@@ -1117,33 +1480,32 @@ class DocxEditorWidget(QWidget):
 
         try:
             worker.image_loaded.disconnect()
-        except Exception:
+        except (TypeError, RuntimeError):
             pass
         try:
             worker.finished_loading.disconnect()
-        except Exception:
+        except (TypeError, RuntimeError):
             pass
         try:
             worker.finished.disconnect()
-        except Exception:
+        except (TypeError, RuntimeError):
             pass
 
         try:
             if worker.isRunning():
                 worker.stop()
-                if not worker.wait(wait_ms):
-                    self._stopping_image_loader_workers.append(worker)
-                    try:
-                        worker.finished.connect(
-                            lambda w=worker: self._release_stopped_image_loader_worker(w)
-                        )
-                    except RuntimeError:
-                        pass
-                    try:
-                        worker.finished.connect(worker.deleteLater)
-                    except RuntimeError:
-                        pass
-                    return
+                self._stopping_image_loader_workers.append(worker)
+                try:
+                    worker.finished.connect(
+                        lambda w=worker: self._release_stopped_image_loader_worker(w)
+                    )
+                except RuntimeError:
+                    pass
+                try:
+                    worker.finished.connect(worker.deleteLater)
+                except RuntimeError:
+                    pass
+                return
         except RuntimeError:
             # Qt may already have deleted the C++ object while Python still has
             # a stale wrapper. Treat it as stopped.
@@ -1211,6 +1573,12 @@ class DocxEditorWidget(QWidget):
         cleaned = re.sub(r"\s+", "", cleaned)
         return len(cleaned)
 
+    def _schedule_word_count_update(self):
+        """大文档下避免每次输入或移动光标都复制整篇文本。"""
+        if self._closing or not hasattr(self, "_word_count_timer"):
+            return
+        self._word_count_timer.start(250)
+
     @staticmethod
     def _int_to_cn(num):
         digits = "零一二三四五六七八九"
@@ -1254,7 +1622,7 @@ class DocxEditorWidget(QWidget):
         for m in re.finditer(r"第\s*([0-9]+)\s*章", text):
             try:
                 max_num = max(max_num, int(m.group(1)))
-            except Exception:
+            except ValueError:
                 pass
         cn_map = {
             "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
@@ -1303,10 +1671,23 @@ class DocxEditorWidget(QWidget):
 
     def clear_editor(self):
         self.editor.clear()
+        self.editor.document().setModified(False)
         self.editor.clear_save_mark()
         self.current_file_path = None
         self.next_chapter_number = 1
         self._update_word_count_display()
+
+    def _confirm_discard_current(self, action_name):
+        if not self.editor.document().isModified():
+            return True
+        reply = QMessageBox.question(
+            self,
+            action_name,
+            f"当前文档有尚未导出的修改。\n\n继续{action_name}会放弃这些修改，确定继续吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
 
     def batch_delete_text(self):
         """批量删除指定文本"""
@@ -1351,8 +1732,8 @@ class DocxEditorWidget(QWidget):
             try:
                 import shutil
                 shutil.move(old_path, new_path)
-            except Exception as e:
-                print(f"Error moving draft: {e}")
+            except OSError:
+                logger.warning("旧版 DOCX 草稿迁移失败", exc_info=True)
 
         return new_path
 
@@ -1374,6 +1755,7 @@ class DocxEditorWidget(QWidget):
         """
         document = self.editor.document()
         extracted_data = []
+        image_cache = {}
         root_frame = document.rootFrame()
         it = root_frame.begin()
 
@@ -1388,7 +1770,7 @@ class DocxEditorWidget(QWidget):
             if block.isValid():
                 extracted_data.append({
                     "type": "paragraph",
-                    "items": self._extract_block_items(document, block),
+                    "items": self._extract_block_items(document, block, image_cache),
                 })
             it += 1
 
@@ -1397,7 +1779,9 @@ class DocxEditorWidget(QWidget):
             extracted_data.append({"type": "paragraph", "items": []})
         return extracted_data
 
-    def _extract_block_items(self, document, block):
+    def _extract_block_items(self, document, block, image_cache=None):
+        if image_cache is None:
+            image_cache = {}
         block_items = []
         iterator = block.begin()
         while not iterator.atEnd():
@@ -1408,16 +1792,23 @@ class DocxEditorWidget(QWidget):
                     img_fmt = char_format.toImageFormat()
                     name = img_fmt.name()
                     try:
-                        image_variant = document.resource(QTextDocument.ResourceType.ImageResource, QUrl(name))
-                        if image_variant:
-                            qimage = QImage(image_variant)
+                        qimage = image_cache.get(name)
+                        if qimage is None:
+                            image_variant = document.resource(
+                                QTextDocument.ResourceType.ImageResource,
+                                QUrl(name),
+                            )
+                            qimage = QImage(image_variant) if image_variant else QImage()
                             if not qimage.isNull():
-                                block_items.append({
-                                    'type': 'image',
-                                    'qimage': qimage.copy(),
-                                })
-                    except Exception as e:
-                        print(f"Error extracting image {name}: {e}")
+                                image_cache[name] = qimage
+                        if not qimage.isNull():
+                            block_items.append({
+                                'type': 'image',
+                                'qimage': qimage,
+                                'cache_key': name,
+                            })
+                    except (RuntimeError, TypeError, ValueError):
+                        logger.warning("无法提取编辑器图片: %s", name, exc_info=True)
                 else:
                     text = fragment.text().replace('\ufffc', '')
                     if text:
@@ -1443,7 +1834,6 @@ class DocxEditorWidget(QWidget):
             for c_idx in range(table.columns()):
                 cell = table.cellAt(r_idx, c_idx)
                 if cell.row() != r_idx or cell.column() != c_idx:
-                    row_data.append(None)
                     continue
                 text_cursor = cell.firstCursorPosition()
                 text_cursor.setPosition(
@@ -1502,8 +1892,8 @@ class DocxEditorWidget(QWidget):
 
                 self.current_attempt_save_time = time.time()
 
-            except Exception as e:
-                print(f"Debug: Auto-save setup failed: {e}")
+            except Exception:
+                logger.exception("无法启动 DOCX 自动保存")
                 self.is_saving = False
                 self.progress_bar.hide()  # 出错隐藏
 
@@ -1513,7 +1903,7 @@ class DocxEditorWidget(QWidget):
         self.is_saving = False  # 标记保存结束
 
         if success:
-            print(f"Debug: Auto-saved to {msg} (Async)")
+            logger.debug("DOCX 草稿自动保存完成: %s", msg)
             if hasattr(self, 'current_attempt_save_time'):
                 self.last_save_time = self.current_attempt_save_time
 
@@ -1524,7 +1914,7 @@ class DocxEditorWidget(QWidget):
             self.status_label.setText("自动保存完成")
             self.progress_bar.setValue(100)
         else:
-            print(f"Debug: Auto-save worker failed: {msg}")
+            logger.warning("DOCX 草稿自动保存失败: %s", msg)
             self.status_label.setText("自动保存失败")
 
         # --- 修改点 3: 延迟 1.5 秒后隐藏进度条，避免闪烁 ---
@@ -1560,6 +1950,7 @@ class DocxEditorWidget(QWidget):
             self.manual_save_worker.start()
 
         except Exception as e:
+            logger.exception("无法启动 DOCX 手动草稿保存")
             self.is_saving = False
             self.progress_bar.hide()
             QMessageBox.critical(self, "保存失败", f"无法保存草稿:\n{e}")
@@ -1586,24 +1977,190 @@ class DocxEditorWidget(QWidget):
 
     def on_document_changed(self):
         self.last_change_time = time.time()
-        self._update_word_count_display()
+        self._schedule_word_count_update()
 
     def load_autosave_draft(self):
-        """加载自动保存的草稿"""
+        """异步加载自动保存的草稿，避免构造模块时阻塞界面。"""
         if not self._ensure_python_docx_available(show_message=False):
             return
 
         draft_path = self.get_draft_path()
         if os.path.exists(draft_path):
             try:
-                # 复用 open_docx 的逻辑，稍微修改一下让它接受路径参数
-                self.load_docx_from_path(draft_path)
-                print(f"Debug: Loaded draft from {draft_path}")
-            except Exception as e:
-                print(f"Debug: Failed to load draft: {e}")
+                size = os.path.getsize(draft_path)
+                if size > 64 * 1024 * 1024:
+                    self.status_label.setText("自动草稿超过 64 MB，已跳过自动恢复。")
+                    logger.warning("跳过过大的 DOCX 草稿: %s (%d bytes)", draft_path, size)
+                    return
+                self.load_docx_from_path(draft_path, asynchronous=True)
+            except Exception:
+                logger.exception("DOCX 草稿加载失败: %s", draft_path)
 
-    # 将原来的 open_docx 逻辑拆分，以便复用
-    def load_docx_from_path(self, file_path):
+    def load_docx_from_path(self, file_path, asynchronous=True):
+        """Load a DOCX asynchronously by default; keep a sync path for tests/tools."""
+        if not asynchronous:
+            return self._load_docx_sync(file_path)
+        if not self._ensure_python_docx_available():
+            return
+        try:
+            file_path = os.path.abspath(os.fspath(file_path))
+            if not os.path.isfile(file_path):
+                raise OSError(f"文件不存在: {file_path}")
+            old_worker = self.docx_load_worker
+            if old_worker is not None and old_worker.isRunning():
+                old_worker.requestInterruption()
+                old_worker.quit()
+            self._docx_load_generation += 1
+            generation = self._docx_load_generation
+            worker = DocxLoadWorker(file_path)
+            self.docx_load_worker = worker
+            self.status_label.setText("正在后台解析 DOCX...")
+            worker.progress.connect(lambda value: self.progress_bar.setValue(value))
+            worker.loaded.connect(
+                lambda package, gen=generation: self._on_docx_loaded(gen, package)
+            )
+            worker.failed.connect(
+                lambda message, gen=generation: self._on_docx_load_failed(gen, message)
+            )
+            worker.finished.connect(
+                lambda gen=generation, w=worker: self._on_docx_load_finished(gen, w)
+            )
+            worker.finished.connect(worker.deleteLater)
+            self.progress_bar.setValue(0)
+            self.progress_bar.show()
+            worker.start()
+        except Exception as exc:
+            logger.exception("无法启动 DOCX 加载线程: %s", file_path)
+            self.status_label.setText(f"DOCX 加载失败: {exc}")
+
+    def _on_docx_load_finished(self, generation, worker):
+        if generation == self._docx_load_generation and self.docx_load_worker is worker:
+            self.docx_load_worker = None
+
+    def _on_docx_load_failed(self, generation, message):
+        if generation != self._docx_load_generation or self._closing:
+            return
+        self.progress_bar.hide()
+        self.status_label.setText(f"DOCX 加载失败: {message}")
+        logger.warning("DOCX 加载失败: %s", message)
+
+    def _on_docx_loaded(self, generation, package):
+        if generation != self._docx_load_generation or self._closing:
+            return
+        self._load_package = package or {"blocks": [], "images": {}}
+        self._load_index = 0
+        self._load_image_queue = []
+        self._load_queued_rids = set()
+        self._load_staging_document = QTextDocument(self.editor)
+        self._load_staging_document.setDefaultFont(self.editor.document().defaultFont())
+        self._load_staging_cursor = QTextCursor(self._load_staging_document)
+        self._load_staging_cursor.movePosition(QTextCursor.MoveOperation.Start)
+        self.status_label.setText("DOCX 文本加载中...")
+        QTimer.singleShot(0, lambda gen=generation: self._apply_docx_batch(gen))
+
+    def _apply_docx_batch(self, generation):
+        if generation != self._docx_load_generation or self._closing:
+            return
+        package = self._load_package or {}
+        blocks = package.get("blocks", [])
+        end = min(len(blocks), self._load_index + 40)
+        while self._load_index < end:
+            block = blocks[self._load_index]
+            if block.get("type") == "table":
+                self._insert_docx_table(self._load_staging_cursor, block)
+            else:
+                self._insert_serialized_paragraph(
+                    self._load_staging_cursor,
+                    block.get("items", []),
+                    package.get("images", {}),
+                )
+            self._load_staging_cursor.insertBlock()
+            self._load_index += 1
+
+        total = max(1, len(blocks))
+        self.progress_bar.setValue(min(100, int(self._load_index * 100 / total)))
+        if self._load_index < len(blocks):
+            QTimer.singleShot(0, lambda gen=generation: self._apply_docx_batch(gen))
+            return
+
+        old_document = self.editor.document()
+        old_undo_enabled = self.editor.isUndoRedoEnabled()
+        self.editor.blockSignals(True)
+        self.editor.setUpdatesEnabled(False)
+        self.editor.setUndoRedoEnabled(False)
+        try:
+            self._stop_image_loader_worker(wait_ms=0)
+            try:
+                old_document.contentsChange.disconnect(self.on_document_changed)
+            except (TypeError, RuntimeError):
+                pass
+            self.editor.setDocument(self._load_staging_document)
+            self._load_staging_document.contentsChange.connect(self.on_document_changed)
+            self.editor.setTextCursor(self._load_staging_cursor)
+            self._load_staging_document.setModified(False)
+            self.editor.clear_save_mark()
+        finally:
+            self.editor.setUndoRedoEnabled(old_undo_enabled)
+            self.editor.setUpdatesEnabled(True)
+            self.editor.blockSignals(False)
+
+        self._sync_chapter_counter_from_document()
+        self._update_word_count_display()
+        self.status_label.setText("文本已加载，图片加载中...")
+        self._start_async_image_loading(self._load_image_queue)
+        self.progress_bar.setValue(100)
+        self._progress_hide_timer.start(600)
+        self._load_package = None
+        self._load_staging_document = None
+        self._load_staging_cursor = None
+
+    def _insert_serialized_paragraph(self, cursor, items, image_parts):
+        alignment = next((item.get("alignment") for item in items if item.get("alignment")), None)
+        tag = {
+            "center": '<p align="center">',
+            "right": '<p align="right">',
+            "justify": '<p align="justify">',
+        }.get(alignment, "<p>")
+        html = [tag]
+        for item in items:
+            if item.get("type") == "image":
+                rid = str(item.get("rid") or "")
+                blob = image_parts.get(rid)
+                if rid and blob:
+                    if rid not in self._load_queued_rids:
+                        self._load_queued_rids.add(rid)
+                        self._load_image_queue.append({"rid": rid, "blob": blob})
+                    resource_url = self._rid_resource_url(rid)
+                    self._load_staging_document.addResource(
+                        QTextDocument.ResourceType.ImageResource,
+                        resource_url,
+                        self._build_placeholder_image(),
+                    )
+                    html.append(f'<img src="{resource_url.toString()}" data-doc-rid="{rid}">')
+                continue
+            text = str(item.get("text") or "")
+            if not text:
+                continue
+            escaped = (
+                text.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            )
+            if item.get("bold"):
+                escaped = f"<b>{escaped}</b>"
+            if item.get("italic"):
+                escaped = f"<i>{escaped}</i>"
+            if item.get("underline"):
+                escaped = f"<u>{escaped}</u>"
+            color = str(item.get("color") or "")
+            if re.fullmatch(r"[0-9A-Fa-f]{6}", color):
+                escaped = f'<span style="color:#{color}">{escaped}</span>'
+            html.append(escaped)
+        html.append("</p>")
+        cursor.insertHtml("".join(html))
+
+    # 保留同步实现供兼容性调用；GUI 默认走上面的后台路径。
+    def _load_docx_sync(self, file_path):
         try:
             import docx
             from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -1613,69 +2170,78 @@ class DocxEditorWidget(QWidget):
             show_python_docx_missing(self)
             return
 
-        self._stop_image_loader_worker()
-
         doc = docx.Document(file_path)
+        image_parts = {}
+        for rel in doc.part.rels.values():
+            if "image" in rel.target_ref:
+                image_parts[rel.rId] = rel.target_part
+        image_queue = []
+        queued_rids = set()
+
+        namespaces = {
+            'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main',
+            'a': 'http://schemas.openxmlformats.org/drawingml/2006/main',
+            'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+            'v': 'urn:schemas-microsoft-com:vml'
+        }
+
+        # 先在独立文档中完成转换。只有全部成功后才替换当前编辑器，
+        # 因此损坏文件或解析异常不会清空用户正在编辑的内容。
+        staging_document = QTextDocument(self.editor)
+        staging_document.setDefaultFont(self.editor.document().defaultFont())
+        cursor = QTextCursor(staging_document)
+        cursor.movePosition(QTextCursor.MoveOperation.Start)
+
+        table_idx = 0
+        for child in doc.element.body.iterchildren():
+            tag = str(child.tag).lower()
+            if tag.endswith("}p"):
+                para = Paragraph(child, doc)
+                self._insert_docx_paragraph(
+                    cursor,
+                    para,
+                    namespaces,
+                    image_parts,
+                    WD_ALIGN_PARAGRAPH,
+                    image_queue,
+                    queued_rids,
+                    staging_document,
+                )
+                cursor.insertBlock()
+            elif tag.endswith("}tbl"):
+                if table_idx < len(doc.tables):
+                    table = doc.tables[table_idx]
+                else:
+                    table = Table(child, doc)
+                table_idx += 1
+                self._insert_docx_table(cursor, table)
+                cursor.insertBlock()
+
+        old_document = self.editor.document()
         old_undo_enabled = self.editor.isUndoRedoEnabled()
         self.editor.blockSignals(True)
         self.editor.setUpdatesEnabled(False)
         self.editor.setUndoRedoEnabled(False)
-        self.editor.clear()
-        # 注意：如果是加载草稿，我们不设置 current_file_path，这样用户点击保存时仍会提示另存为
-        # 除非是真正的 open_docx 用户手动选择的文件
-
         try:
-            image_parts = {}
-            for rel in doc.part.rels.values():
-                if "image" in rel.target_ref:
-                    image_parts[rel.rId] = rel.target_part
-            image_queue = []
-            queued_rids = set()
-
-            namespaces = {
-                'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main',
-                'a': 'http://schemas.openxmlformats.org/drawingml/2006/main',
-                'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
-                'v': 'urn:schemas-microsoft-com:vml'
-            }
-            cursor = self.editor.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.Start)
-
-            table_idx = 0
-            for child in doc.element.body.iterchildren():
-                tag = str(child.tag).lower()
-                if tag.endswith("}p"):
-                    para = Paragraph(child, doc)
-                    self._insert_docx_paragraph(
-                        cursor,
-                        para,
-                        namespaces,
-                        image_parts,
-                        WD_ALIGN_PARAGRAPH,
-                        image_queue,
-                        queued_rids,
-                    )
-                    cursor.insertBlock()
-                elif tag.endswith("}tbl"):
-                    if table_idx < len(doc.tables):
-                        table = doc.tables[table_idx]
-                    else:
-                        table = Table(child, doc)
-                    table_idx += 1
-                    self._insert_docx_table(cursor, table)
-                    cursor.insertBlock()
-
+            self._stop_image_loader_worker()
+            try:
+                old_document.contentsChange.disconnect(self.on_document_changed)
+            except (TypeError, RuntimeError):
+                pass
+            self.editor.setDocument(staging_document)
+            staging_document.contentsChange.connect(self.on_document_changed)
             self.editor.setTextCursor(cursor)
-            self.editor.document().setModified(False)
+            staging_document.setModified(False)
             self.editor.clear_save_mark()
-            self._sync_chapter_counter_from_document()
-            self._update_word_count_display()
-            self.status_label.setText("文本与表格已加载，图片加载中...")
-            self._start_async_image_loading(image_queue)
         finally:
             self.editor.setUndoRedoEnabled(old_undo_enabled)
             self.editor.setUpdatesEnabled(True)
             self.editor.blockSignals(False)
+
+        self._sync_chapter_counter_from_document()
+        self._update_word_count_display()
+        self.status_label.setText("文本与表格已加载，图片加载中...")
+        self._start_async_image_loading(image_queue)
 
     def _insert_docx_paragraph(
         self,
@@ -1686,7 +2252,9 @@ class DocxEditorWidget(QWidget):
         wd_align_enum,
         image_queue,
         queued_rids,
+        target_document=None,
     ):
+        target_document = target_document or cursor.document()
         para_html = "<p>"
         if para.alignment == wd_align_enum.CENTER:
             para_html = '<p align="center">'
@@ -1720,7 +2288,7 @@ class DocxEditorWidget(QWidget):
                     if rId not in queued_rids:
                         queued_rids.add(rId)
                         image_queue.append({"rid": rId, "blob": image_parts[rId].blob})
-                        self.editor.document().addResource(
+                        target_document.addResource(
                             QTextDocument.ResourceType.ImageResource,
                             resource_url,
                             self._build_placeholder_image(),
@@ -1754,58 +2322,24 @@ class DocxEditorWidget(QWidget):
         cursor.insertHtml(para_html)
 
     def _insert_docx_table(self, cursor, table):
-        row_count = len(table.rows)
-        col_count = max((len(row.cells) for row in table.rows), default=0)
+        row_count, col_count, cells = get_docx_table_layout(table)
         if row_count <= 0 or col_count <= 0:
             return
         qtable = cursor.insertTable(row_count, col_count)
-        occupied = [[False for _ in range(col_count)] for _ in range(row_count)]
-
-        for r_idx in range(row_count):
-            for c_idx in range(col_count):
-                if occupied[r_idx][c_idx]:
-                    continue
-                cell = table.cell(r_idx, c_idx)
-                # 通过 XML 网格跨度信息重建合并
-                row_span = 1
-                col_span = 1
-                try:
-                    tc = cell._tc
-                    tc_pr = tc.tcPr
-                    if tc_pr is not None and tc_pr.gridSpan is not None and tc_pr.gridSpan.val:
-                        col_span = max(1, int(tc_pr.gridSpan.val))
-                    below = tc.xpath(".//w:vMerge", namespaces={"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"})
-                    if below:
-                        rr = r_idx + 1
-                        while rr < row_count:
-                            next_cell = table.cell(rr, c_idx)
-                            next_vmerge = next_cell._tc.xpath(".//w:vMerge", namespaces={"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"})
-                            if not next_vmerge:
-                                break
-                            row_span += 1
-                            rr += 1
-                except Exception:
-                    row_span = 1
-                    col_span = 1
-
-                row_span = min(row_span, row_count - r_idx)
-                col_span = min(col_span, col_count - c_idx)
-                qt_cell = qtable.cellAt(r_idx, c_idx)
-                cell_cursor = qt_cell.firstCursorPosition()
-                cell_cursor.insertText((cell.text or "").strip())
-                if row_span > 1 or col_span > 1:
-                    qtable.mergeCells(r_idx, c_idx, row_span, col_span)
-                for rr in range(r_idx, r_idx + row_span):
-                    for cc in range(c_idx, c_idx + col_span):
-                        occupied[rr][cc] = True
+        for cell in cells:
+            row_index = cell["row"]
+            column = cell["column"]
+            rowspan = min(cell["rowspan"], row_count - row_index)
+            colspan = min(cell["colspan"], col_count - column)
+            qt_cell = qtable.cellAt(row_index, column)
+            qt_cell.firstCursorPosition().insertText(cell["text"].strip())
+            if rowspan > 1 or colspan > 1:
+                qtable.mergeCells(row_index, column, rowspan, colspan)
 
     def new_docx(self):
         """新建文档（清空编辑器）"""
-        if self.editor.document().isModified():
-            reply = QMessageBox.question(self, "新建文档", "当前文档未保存，确定要新建吗？",
-                                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-            if reply == QMessageBox.StandardButton.No:
-                return
+        if not self._confirm_discard_current("新建文档"):
+            return
         self.clear_editor()
 
     def insert_image_from_url(self):
@@ -1819,30 +2353,38 @@ class DocxEditorWidget(QWidget):
                     "请直接在浏览器中【右键复制图片】，然后在编辑器中【粘贴】即可。")
                 return
 
+            existing_worker = self._image_download_worker
+            try:
+                if existing_worker is not None and existing_worker.isRunning():
+                    QMessageBox.information(self, "正在下载", "已有图片正在下载，请稍候再试。")
+                    return
+            except RuntimeError:
+                self._image_download_worker = None
+
             # 手动调用粘贴编辑器的逻辑（这里虽然无法复用 insertFromMimeData 的正则逻辑，
             # 但我们可以简单模拟一个类似的行为，或者直接在这里实现单纯的图片下载插入）
             # 由于上一步删除了 _download_and_insert_image，这里需要重新实现一个简单的版本
             # 或者直接实例化一个 helper，但最简单的是直接在这里写几行代码。
 
-            try:
-                import requests
-                headers = {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-                }
-                response = requests.get(url, headers=headers, timeout=10)
-                if response.status_code == 200:
-                    image_data = response.content
-                    image = QImage.fromData(image_data)
+            worker = ImageDownloadWorker(url)
+            self._image_download_worker = worker
+            self.status_label.setText("正在下载图片...")
+            worker.finished_image.connect(self._on_image_download_finished)
+            worker.finished.connect(worker.deleteLater)
+            worker.start()
 
-                    if not image.isNull():
-                        self.editor._insert_image(image)
-                        self.editor.append("") # 换行
-                    else:
-                        QMessageBox.warning(self, "错误", "无法解析图片数据。")
-                else:
-                    QMessageBox.warning(self, "错误", f"下载失败，状态码: {response.status_code}")
-            except Exception as e:
-                QMessageBox.warning(self, "错误", f"网络请求出错: {e}")
+    def _on_image_download_finished(self, image, error_message):
+        self._image_download_worker = None
+        if self._closing:
+            return
+        if error_message:
+            QMessageBox.warning(self, "错误", f"图片下载失败: {error_message}")
+            return
+        if image is None or image.isNull():
+            QMessageBox.warning(self, "错误", "无法解析图片数据。")
+            return
+        self.editor._insert_image(image)
+        self.status_label.setText("图片已插入")
 
     def quick_save(self):
         """快捷保存 (覆盖当前文件或另存为) - 已修复崩溃问题"""
@@ -1866,16 +2408,17 @@ class DocxEditorWidget(QWidget):
         file_path, _ = QFileDialog.getOpenFileName(self, "选择 Docx 文件", init_dir, "Word Documents (*.docx)")
         if not file_path:
             return
+        if not self._confirm_discard_current("导入文档"):
+            return
 
         try:
-            self.load_docx_from_path(file_path)
+            self.load_docx_from_path(file_path, asynchronous=True)
             self.current_file_path = file_path # 只有手动打开才设置这个
             StateManager().set_last_path("docx_open", file_path)
-            QMessageBox.information(self, "成功", "文件导入成功 (已包含图片)。")
 
         except Exception as e:
             QMessageBox.critical(self, "错误", f"无法打开文件: {e}")
-            traceback.print_exc()
+            logger.exception("无法导入 DOCX: %s", file_path)
 
     # ================== Docx 导出逻辑 ==================
     def save_docx(self):
@@ -1929,6 +2472,7 @@ class DocxEditorWidget(QWidget):
             self.general_save_worker.start()
 
         except Exception as e:
+            logger.exception("无法启动 DOCX 保存线程")
             self.is_saving = False
             self.progress_bar.hide()
             QMessageBox.critical(self, "错误", f"启动保存失败: {e}")

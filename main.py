@@ -1,12 +1,14 @@
 import sys
 import os  # Add os import
 import ctypes
+import faulthandler
+import logging
 # Force inclusion of modules for PyInstaller
 # (Hidden imports are handled in main.spec now)
-from modules.config_manager import migrate_data # Import migration function
+from modules.config_manager import migrate_data, CACHE_DIR # Import migration function
 
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, qInstallMessageHandler
 from PyQt6.QtGui import QFont, QIcon
 from MainWindow import MainWindow
 
@@ -49,6 +51,36 @@ def load_stylesheet(filename: str) -> str:
         return ""
 
 
+_fault_log_handle = None
+
+
+def install_runtime_diagnostics():
+    """Persist Python and Qt crash context for intermittent native failures."""
+    global _fault_log_handle
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        log_path = os.path.join(CACHE_DIR, "runtime.log")
+        logging.basicConfig(
+            filename=log_path,
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(threadName)s %(message)s",
+        )
+        _fault_log_handle = open(
+            os.path.join(CACHE_DIR, "runtime_faults.log"),
+            "a",
+            encoding="utf-8",
+            buffering=1,
+        )
+        faulthandler.enable(_fault_log_handle, all_threads=True)
+
+        def qt_message_handler(_mode, _context, message):
+            logging.getLogger("qt").error(str(message))
+
+        qInstallMessageHandler(qt_message_handler)
+        logging.getLogger(__name__).info("application startup")
+    except Exception:
+        # Diagnostics must never prevent the application from starting.
+        logging.getLogger(__name__).exception("failed to install runtime diagnostics")
 if __name__ == "__main__":
     """
     PyQt6 应用程序的主入口点
@@ -61,11 +93,17 @@ if __name__ == "__main__":
     """
     import argparse
 
+    install_runtime_diagnostics()
+
     # Parse command line arguments
     parser = argparse.ArgumentParser(description='模块化桌面应用框架')
     parser.add_argument('--minimized', action='store_true',
                         help='启动时最小化到系统托盘')
+    parser.add_argument('--safe-mode', action='store_true',
+                        help='禁用自动草稿恢复和 Shell 外部调用，用于故障隔离')
     args = parser.parse_args()
+    if args.safe_mode:
+        os.environ["APP_SAFE_MODE"] = "1"
 
     # 设置 AppUserModelID 以确保任务栏图标并在 Windows 分组中正常显示
     try:

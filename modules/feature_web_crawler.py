@@ -23,6 +23,7 @@ from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtCore import QUrl
 
 from .config_manager import DATA_DIR
+from .shell_gateway import ShellGateway
 
 MODE_STATIC = "static"
 MODE_DYNAMIC = "dynamic"
@@ -45,7 +46,7 @@ def get_feature():
         "name": "网页爬虫",
         "widget": WebCrawlerWidget,
         "category": "工具集",
-        "icon": "",
+        "icon": "assets/icons/web_crawler.png",
     }
 
 
@@ -2398,4 +2399,5 @@ class WebCrawlerWidget(QWidget):
 
     def _open_history_dir(self):
         os.makedirs(CRAWLER_HISTORY_DIR, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(CRAWLER_HISTORY_DIR))
+        if not ShellGateway.open_folder(CRAWLER_HISTORY_DIR):
+            QMessageBox.warning(self, "打开失败", f"无法打开历史记录目录：\n{CRAWLER_HISTORY_DIR}")

@@ -14,6 +14,7 @@ import threading
 import time
 
 from .config_manager import StateManager, DATA_DIR
+from .shell_gateway import ShellGateway
 from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -878,7 +879,7 @@ def get_feature():
         "name": "双盘重复文件检查",
         "widget": DuplicateCompareWidget,
         "category": "工具集",
-        "icon": "",
+        "icon": "assets/icons/duplicate_compare.png",
     }
 
 
@@ -2157,12 +2158,12 @@ class DuplicateCompareWidget(QWidget):
         if hasattr(self, "worker"):
             self.worker.stop()
         if hasattr(self, "thread") and self.thread.isRunning():
+            self.thread.requestInterruption()
             self.thread.quit()
-            if not self.thread.wait(3000):
-                self._close_pending = False
-                event.ignore()
-                QTimer.singleShot(200, self.close)
-                return
+            self._close_pending = False
+            event.ignore()
+            QTimer.singleShot(150, self.close)
+            return
         super().closeEvent(event)
 
     def _create_section_header(self, text):
@@ -3436,18 +3437,11 @@ class DuplicateCompareWidget(QWidget):
             return
 
         folder_path = os.path.dirname(file_path)
-        try:
-            if os.name == "nt":
-                ok = QProcess.startDetached("explorer.exe", ["/select,", file_path])
-                if not ok:
-                    raise RuntimeError("explorer select failed")
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", "-R", file_path])
-            else:
-                QDesktopServices.openUrl(QUrl.fromLocalFile(folder_path))
-            self.update_status(f"已打开盘{side.upper()}所在文件夹。")
-        except Exception:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(folder_path))
+        if not ShellGateway.reveal(file_path, select=True):
+            QApplication.clipboard().setText(file_path)
+            self.update_status("Explorer 暂时不可用，文件路径已复制到剪贴板")
+            return
+        self.update_status(f"已打开盘{side.upper()}所在文件夹。")
 
     def _drag_path_for_row(self, row):
         side = self.drag_side_combo.currentData()

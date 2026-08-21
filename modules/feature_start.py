@@ -1,13 +1,257 @@
-from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QToolButton, QMessageBox,
-                             QSizePolicy, QStyle, QGridLayout, QLabel, QFrame, QLineEdit,
-                             QStackedWidget, QListWidget, QListWidgetItem, QPushButton)
-from PyQt6.QtGui import QPixmap, QIcon, QImage, QFont, QAction, QDragEnterEvent, QDropEvent # 添加了 QDragEnterEvent, QDropEvent
-from PyQt6.QtCore import Qt, QSize, QFileInfo, QThread, pyqtSignal, QUrl # 添加了 QUrl
-import os # 导入 os 模块，用于与操作系统交互，如文件路径操作
-from PyQt6.QtWidgets import QFileDialog, QInputDialog, QFileIconProvider, QMenu # 导入文件选择对话框
-from PyQt6.QtWidgets import QListWidget, QListWidgetItem, QSplitter, QPushButton # added QListWidget, etc
-from .config_manager import CACHE_DIR, StateManager
+from __future__ import annotations
+
+from collections import deque
+import json
+import os
+import shutil
 import subprocess
+import tempfile
+import time
+
+from PyQt6.QtCore import QFileInfo, QSize, QThread, QTimer, Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QAction, QDesktopServices, QDragEnterEvent, QDropEvent, QIcon, QPixmap
+from PyQt6.QtWidgets import (
+    QFileDialog,
+    QFileIconProvider,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QStyle,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .config_manager import CACHE_DIR, LAUNCHER_CONFIG_FILE, StateManager
+from .metadata.favicon_provider import (
+    FAVICON_CACHE_TTL_SECONDS,
+    favicon_cache_is_fresh,
+    fetch_favicon_png,
+)
+
+
+CONFIG_VERSION = 2
+DEFAULT_APPS = [
+    {"name": "记事本", "path": "notepad.exe"},
+    {"name": "计算器", "path": "calc.exe"},
+    {"name": "画图", "path": "mspaint.exe"},
+    {"name": "任务管理器", "path": "taskmgr.exe"},
+    {"name": "CMD", "path": "cmd.exe"},
+    {"name": "注册表", "path": "regedit.exe"},
+]
+DEFAULT_BOOKMARKS = [
+    {"name": "百度", "url": "https://www.baidu.com"},
+    {"name": "Google", "url": "https://www.google.com"},
+    {"name": "GitHub", "url": "https://github.com"},
+]
+CONSOLE_PROGRAMS = {"cmd.exe", "powershell.exe", "pwsh.exe"}
+# 一键启动可识别的“应用”后缀：.exe 直接启动进程，
+# 其余脚本/快捷方式（.bat/.cmd/.lnk/.vbs 等）保持系统双击（ShellExecute）语义；
+# .ps1 直接交给 PowerShell 执行。
+APP_EXTENSIONS = {".exe", ".bat", ".cmd", ".lnk", ".vbs", ".ps1"}
+SCRIPT_EXTENSIONS = APP_EXTENSIONS - {".exe"}
+POWERSHELL_COMMANDS = ("pwsh", "powershell")
+MAX_BATCH_FILE_BYTES = 256 * 1024
+
+
+def normalize_local_path(path: str) -> str:
+    value = os.fspath(path).strip() if isinstance(path, (str, os.PathLike)) else ""
+    if not value:
+        return ""
+    if os.path.isabs(value) or os.path.dirname(value):
+        return os.path.normpath(value)
+    return value
+
+
+def local_path_key(path: str) -> str:
+    value = normalize_local_path(path)
+    if not value:
+        return ""
+    if os.path.isabs(value) or os.path.dirname(value):
+        return os.path.normcase(os.path.abspath(value))
+    return os.path.normcase(value)
+
+
+def normalize_bookmark_url(value: str) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "https://" + text
+    url = QUrl.fromUserInput(text)
+    scheme = url.scheme().lower()
+    if (
+        not url.isValid()
+        or scheme not in {"http", "https"}
+        or not url.host()
+        or url.userName()
+        or url.password()
+    ):
+        return ""
+    url.setScheme(scheme)
+    url.setHost(url.host().lower())
+    return bytes(url.toEncoded()).decode("ascii")
+
+
+def _validated_named_paths(values, *, item_type: str | None = None) -> tuple[list[dict], int]:
+    if not isinstance(values, list):
+        return [], 1
+    result: list[dict] = []
+    seen: set[str] = set()
+    skipped = 0
+    for raw in values:
+        if not isinstance(raw, dict):
+            skipped += 1
+            continue
+        name = raw.get("name", "")
+        path = normalize_local_path(raw.get("path", ""))
+        if not isinstance(name, str) or not name.strip() or not path:
+            skipped += 1
+            continue
+        key = local_path_key(path)
+        if key in seen:
+            skipped += 1
+            continue
+        entry = {"name": name.strip(), "path": path}
+        if item_type is not None:
+            stored_type = raw.get("type", item_type)
+            entry["type"] = stored_type if stored_type in {"file", "folder"} else item_type
+        result.append(entry)
+        seen.add(key)
+    return result, skipped
+
+
+def _validated_bookmarks(values) -> tuple[list[dict], int]:
+    if not isinstance(values, list):
+        return [], 1
+    result: list[dict] = []
+    seen: set[str] = set()
+    skipped = 0
+    for raw in values:
+        if not isinstance(raw, dict):
+            skipped += 1
+            continue
+        name = raw.get("name", "")
+        url = normalize_bookmark_url(raw.get("url", ""))
+        if not isinstance(name, str) or not name.strip() or not url or url in seen:
+            skipped += 1
+            continue
+        result.append({"name": name.strip(), "url": url})
+        seen.add(url)
+    return result, skipped
+
+
+def validate_launcher_config(data) -> tuple[dict, int, bool]:
+    """Validate current and legacy launcher data without raising on bad entries."""
+    migrated = not isinstance(data, dict) or data.get("version") != CONFIG_VERSION
+    if isinstance(data, list):
+        raw_apps = data
+        raw_folders = []
+        raw_bookmarks = DEFAULT_BOOKMARKS
+    elif isinstance(data, dict):
+        raw_apps = data.get("apps", DEFAULT_APPS)
+        raw_folders = data.get("folders", [])
+        raw_bookmarks = data.get("bookmarks", DEFAULT_BOOKMARKS)
+    else:
+        raw_apps = DEFAULT_APPS
+        raw_folders = []
+        raw_bookmarks = DEFAULT_BOOKMARKS
+
+    apps, skipped_apps = _validated_named_paths(raw_apps)
+    folders, skipped_folders = _validated_named_paths(raw_folders, item_type="folder")
+    bookmarks, skipped_bookmarks = _validated_bookmarks(raw_bookmarks)
+    return (
+        {
+            "version": CONFIG_VERSION,
+            "apps": apps,
+            "folders": folders,
+            "bookmarks": bookmarks,
+        },
+        skipped_apps + skipped_folders + skipped_bookmarks,
+        migrated,
+    )
+
+
+def atomic_write_json(path: str, data: dict) -> None:
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, temporary_path = tempfile.mkstemp(prefix=".launcher-", suffix=".json", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if os.path.exists(temporary_path):
+            try:
+                os.remove(temporary_path)
+            except OSError:
+                pass
+
+
+def build_launch_spec(path: str, resolver=shutil.which) -> dict | None:
+    value = normalize_local_path(path)
+    if not value:
+        return None
+    if not os.path.exists(value):
+        resolved = resolver(value)
+        if not resolved:
+            return None
+        value = os.path.normpath(resolved)
+
+    absolute = os.path.abspath(value)
+    cwd = absolute if os.path.isdir(absolute) else os.path.dirname(absolute)
+    extension = os.path.splitext(absolute)[1].lower()
+    if os.path.isdir(absolute) or extension not in APP_EXTENSIONS:
+        return {"kind": "startfile", "path": absolute, "cwd": cwd}
+    if extension == ".ps1":
+        program = None
+        for candidate in POWERSHELL_COMMANDS:
+            resolved = resolver(candidate)
+            if resolved:
+                program = os.path.normpath(resolved)
+                break
+        if not program:
+            program = "powershell.exe"
+        return {
+            "kind": "process",
+            "program": program,
+            "args": [
+                program,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                absolute,
+            ],
+            "cwd": cwd,
+            "creationflags": getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+            "shell": False,
+        }
+    if extension in SCRIPT_EXTENSIONS:
+        return {"kind": "startfile", "path": absolute, "cwd": cwd}
+
+    creationflags = 0
+    if os.path.basename(absolute).lower() in CONSOLE_PROGRAMS:
+        creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+    return {
+        "kind": "process",
+        "program": absolute,
+        "args": [absolute],
+        "cwd": cwd,
+        "creationflags": creationflags,
+        "shell": False,
+    }
+
+
 # Ensure cache directory exists
 os.makedirs(CACHE_DIR, exist_ok=True)
 
@@ -19,54 +263,29 @@ os.makedirs(FAVICON_CACHE_DIR, exist_ok=True)
 class FaviconDownloader(QThread):
     """后台下载网站 favicon 的线程"""
     favicon_downloaded = pyqtSignal(str, str)  # url, local_path
+    download_failed = pyqtSignal(str, str)
 
     def __init__(self, url, save_path):
         super().__init__()
         self.url = url
         self.save_path = save_path
+        self.cancelled = False
+        self.succeeded = False
 
     def run(self):
         try:
-            import requests
-            from urllib.parse import urlparse
-
-            if self.isInterruptionRequested():
-                return
-
-            parsed = urlparse(self.url)
-            domain = f"{parsed.scheme}://{parsed.netloc}"
-
-            # 尝试多种 favicon 获取方式
-            favicon_urls = [
-                f"{domain}/favicon.ico",
-                f"{domain}/favicon.png",
-                f"https://www.google.com/s2/favicons?domain={parsed.netloc}&sz=64",
-                f"https://favicon.yandex.net/favicon/{parsed.netloc}",
-            ]
-
-            headers = {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            }
-
-            for fav_url in favicon_urls:
-                if self.isInterruptionRequested():
-                    return
-                try:
-                    resp = requests.get(fav_url, headers=headers, timeout=5, allow_redirects=True)
-                    if resp.status_code == 200 and len(resp.content) > 100:
-                        # 保存图标
-                        with open(self.save_path, 'wb') as f:
-                            f.write(resp.content)
-
-                        # 验证是否为有效图片
-                        if os.path.exists(self.save_path):
-                            self.favicon_downloaded.emit(self.url, self.save_path)
-                            return
-                except:
-                    continue
-
-        except Exception as e:
-            print(f"Favicon download failed for {self.url}: {e}")
+            fetch_favicon_png(self.url, self.save_path, self.isInterruptionRequested)
+            if not self.isInterruptionRequested():
+                self.succeeded = True
+                self.favicon_downloaded.emit(self.url, self.save_path)
+            else:
+                self.cancelled = True
+        except InterruptedError:
+            self.cancelled = True
+            return
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.download_failed.emit(self.url, str(exc))
 
 class FeatureStartWidget(QWidget):
     def __init__(self):
@@ -74,15 +293,22 @@ class FeatureStartWidget(QWidget):
         self.setAcceptDrops(True)
         # --- 初始化数据 ---
         self._favicon_threads = []
-        self._pending_favicon_downloads = []
+        self._pending_favicon_downloads = deque()
         self._active_favicon_urls = set()
-        self._max_favicon_threads = 6
+        self._max_favicon_threads = 4
+        self._downloads_enabled = True
+        self._closing = False
+        self._icon_load_queue = deque()
+        self._queued_icon_paths = set()
         self._app_item_cache = {}
         self._bookmark_item_cache = {}
         self._folder_item_cache = {}
+        self._file_icon_provider = QFileIconProvider()
         self._default_app_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
         self._default_net_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_DriveNetIcon)
-        self.config_file = os.path.join(CACHE_DIR, 'launcher_apps.json')
+        self.config_file = LAUNCHER_CONFIG_FILE
+        self.legacy_config_file = os.path.join(CACHE_DIR, 'launcher_apps.json')
+        self._initial_status_message = ""
         self.apps = []
         self.folders = []
         self.load_data()
@@ -139,7 +365,15 @@ class FeatureStartWidget(QWidget):
 
         # 2. 右侧堆叠窗口 (用来切换显示不同页面)
         self.content_stack = QStackedWidget()
-        main_layout.addWidget(self.content_stack)
+        right_panel = QVBoxLayout()
+        right_panel.setContentsMargins(0, 0, 0, 0)
+        right_panel.setSpacing(0)
+        right_panel.addWidget(self.content_stack, 1)
+        self.status_label = QLabel("")
+        self.status_label.setContentsMargins(12, 5, 12, 5)
+        self.status_label.setStyleSheet("color: #666; border-top: 1px solid #E8E8E8;")
+        right_panel.addWidget(self.status_label)
+        main_layout.addLayout(right_panel, 1)
 
         # --- 创建三个功能页面 ---
         self.page_apps = self.create_apps_page()
@@ -156,22 +390,57 @@ class FeatureStartWidget(QWidget):
         # 默认选中第一项
         self.side_menu.setCurrentRow(0)
 
+        self._icon_timer = QTimer(self)
+        self._icon_timer.setInterval(10)
+        self._icon_timer.timeout.connect(self._process_icon_queue)
+
         # 初始刷新列表
         self.refresh_apps_list()
         self.refresh_bookmark_list()
         self.refresh_folder_list()
+        if self._initial_status_message:
+            self.update_status(self._initial_status_message)
 
     def hideEvent(self, event):
         super().hideEvent(event)
-        # 页面隐藏时尝试停止 favicon 下载线程，降低后台占用
-        if hasattr(self, '_favicon_threads'):
-            for thread in list(self._favicon_threads):
-                try:
-                    if thread.isRunning():
-                        thread.requestInterruption()
-                        thread.wait(200)
-                except Exception:
-                    pass
+        self._downloads_enabled = False
+        self._pending_favicon_downloads.clear()
+        for thread in list(self._favicon_threads):
+            if thread.isRunning():
+                thread.requestInterruption()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._closing:
+            return
+        self._downloads_enabled = True
+        if hasattr(self, "bookmark_list"):
+            self.refresh_bookmark_list()
+        self._start_pending_favicon_downloads()
+
+    def closeEvent(self, event):
+        self._closing = True
+        self._downloads_enabled = False
+        self._pending_favicon_downloads.clear()
+        active_threads = list(self._favicon_threads)
+        for thread in active_threads:
+            if thread.isRunning():
+                thread.requestInterruption()
+        if any(thread.isRunning() for thread in active_threads):
+            event.ignore()
+            QTimer.singleShot(150, self.close)
+            return
+        super().closeEvent(event)
+
+    def update_status(self, message: str, *, error: bool = False):
+        if not hasattr(self, "status_label"):
+            self._initial_status_message = message
+            return
+        color = "#C62828" if error else "#666"
+        self.status_label.setStyleSheet(
+            f"color: {color}; border-top: 1px solid #E8E8E8;"
+        )
+        self.status_label.setText(message)
 
     # --- 新增：构建应用程序页面的函数 ---
     def create_apps_page(self):
@@ -320,66 +589,77 @@ class FeatureStartWidget(QWidget):
         return widget
 
     def load_data(self):
-        """从 JSON 加载配置，支持旧版本迁移"""
-        import json
-        default_apps = [
-            {"name": "记事本", "path": "notepad.exe"},
-            {"name": "计算器", "path": "calc.exe"},
-            {"name": "画图", "path": "mspaint.exe"},
-            {"name": "任务管理器", "path": "taskmgr.exe"},
-            {"name": "CMD", "path": "cmd.exe"},
-            {"name": "注册表", "path": "regedit.exe"}
-        ]
+        """从版本化 JSON 加载配置，并迁移旧缓存文件。"""
+        source_path = self.config_file
+        if not os.path.exists(source_path) and os.path.exists(self.legacy_config_file):
+            source_path = self.legacy_config_file
 
-        default_bookmarks = [
-            {"name": "百度", "url": "https://www.baidu.com"},
-            {"name": "Google", "url": "https://www.google.com"},
-            {"name": "GitHub", "url": "https://github.com"},
-        ]
-
-        if os.path.exists(self.config_file):
+        raw_data = None
+        load_error = None
+        if os.path.exists(source_path):
             try:
-                with open(self.config_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
+                with open(source_path, "r", encoding="utf-8") as stream:
+                    raw_data = json.load(stream)
+            except Exception as exc:
+                load_error = exc
+                backup_path = source_path + ".corrupt.bak"
+                try:
+                    if not os.path.exists(backup_path):
+                        shutil.copy2(source_path, backup_path)
+                except OSError:
+                    pass
 
-                if isinstance(data, list):
-                    # 迁移旧格式 [app1, app2] -> {"apps": [], "folders": [], "bookmarks": []}
-                    self.apps = data
-                    self.folders = []
-                    self.bookmarks = default_bookmarks
-                    # 自动保存新格式
-                    self.save_data()
-                elif isinstance(data, dict):
-                    self.apps = data.get("apps", default_apps)
-                    self.folders = data.get("folders", [])
-                    self.bookmarks = data.get("bookmarks", default_bookmarks)
-                else:
-                    self.apps = default_apps
-                    self.folders = []
-                    self.bookmarks = default_bookmarks
-            except Exception as e:
-                print(f"Error loading config: {e}")
-                self.apps = default_apps
-                self.folders = []
-                self.bookmarks = default_bookmarks
-        else:
-            self.apps = default_apps
-            self.folders = []
-            self.bookmarks = default_bookmarks
+        config, skipped, migrated = validate_launcher_config(raw_data)
+        self.apps = config["apps"]
+        self.folders = config["folders"]
+        self.bookmarks = config["bookmarks"]
+
+        should_write = (
+            not os.path.exists(self.config_file)
+            or source_path != self.config_file
+            or migrated
+            or skipped > 0
+            or load_error is not None
+        )
+        if should_write:
+            try:
+                atomic_write_json(self.config_file, config)
+                if source_path == self.legacy_config_file and os.path.exists(source_path):
+                    backup_path = source_path + ".migrated.bak"
+                    if not os.path.exists(backup_path):
+                        shutil.copy2(source_path, backup_path)
+            except Exception as exc:
+                load_error = load_error or exc
+
+        messages = []
+        if source_path == self.legacy_config_file:
+            messages.append("已迁移旧版启动器配置")
+        if skipped:
+            messages.append(f"已跳过 {skipped} 条无效或重复数据")
+        if load_error:
+            messages.append(f"配置读取异常，已使用安全数据：{load_error}")
+        self._initial_status_message = "；".join(messages)
 
     def save_data(self):
         """保存应用、文件夹和书签列表"""
-        import json
-        data = {
+        data, skipped, _migrated = validate_launcher_config({
+            "version": CONFIG_VERSION,
             "apps": self.apps,
             "folders": self.folders,
-            "bookmarks": getattr(self, 'bookmarks', [])
-        }
+            "bookmarks": getattr(self, "bookmarks", []),
+        })
+        self.apps = data["apps"]
+        self.folders = data["folders"]
+        self.bookmarks = data["bookmarks"]
         try:
-            with open(self.config_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            QMessageBox.warning(self, "错误", f"无法保存配置: {e}")
+            atomic_write_json(self.config_file, data)
+            if skipped:
+                self.update_status(f"保存时跳过了 {skipped} 条无效或重复数据")
+            return True
+        except Exception as exc:
+            self.update_status(f"无法保存配置：{exc}", error=True)
+            QMessageBox.warning(self, "错误", f"无法保存配置: {exc}")
+            return False
 
     # 兼容旧代码调用
     def load_apps(self):
@@ -390,11 +670,16 @@ class FeatureStartWidget(QWidget):
 
     def add_new_app(self):
         """手动添加应用程序"""
+        filter_text = " ".join(f"*{ext}" for ext in sorted(APP_EXTENSIONS))
         file_path, _ = QFileDialog.getOpenFileName(
             self, "选择应用程序", "",
-            "Executables (*.exe *.bat *.cmd *.lnk);;All Files (*)"
+            f"可启动应用 ({filter_text});;All Files (*)"
         )
         if not file_path:
+            return
+        file_path = normalize_local_path(file_path)
+        if any(local_path_key(app.get("path", "")) == local_path_key(file_path) for app in self.apps):
+            QMessageBox.warning(self, "提示", "该应用已在列表中")
             return
 
         # 默认使用文件名作为应用名
@@ -403,8 +688,8 @@ class FeatureStartWidget(QWidget):
 
         if ok and name:
             self.apps.append({"name": name, "path": file_path})
-            self.save_data()
-            self.refresh_apps_list()
+            if self.save_data():
+                self.refresh_apps_list()
 
     def remove_app(self, app_data):
         """移除应用"""
@@ -446,7 +731,7 @@ class FeatureStartWidget(QWidget):
             exe_file = app.get("path", "")
             if not exe_file:
                 continue
-            key = exe_file
+            key = local_path_key(exe_file)
             app_keys.append(key)
 
             item = self._app_item_cache.get(key)
@@ -454,12 +739,12 @@ class FeatureStartWidget(QWidget):
                 item = QListWidgetItem()
                 item.setSizeHint(QSize(100, 90))
                 item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
+                item.setIcon(self._default_app_icon)
                 self._app_item_cache[key] = item
+                self._queue_app_icon(exe_file)
 
             if item.text() != name:
                 item.setText(name)
-            icon = self.get_exe_icon(exe_file) if exe_file else self._default_app_icon
-            item.setIcon(icon)
             item.setData(Qt.ItemDataRole.UserRole, app)
 
             current_row = self.app_list.row(item)
@@ -479,6 +764,27 @@ class FeatureStartWidget(QWidget):
             if row != -1:
                 self.app_list.takeItem(row)
         self.app_list.setUpdatesEnabled(True)
+
+    def _queue_app_icon(self, path):
+        key = local_path_key(path)
+        if not key or key in self._queued_icon_paths:
+            return
+        self._queued_icon_paths.add(key)
+        self._icon_load_queue.append((key, path))
+        if hasattr(self, "_icon_timer") and not self._icon_timer.isActive():
+            self._icon_timer.start()
+
+    def _process_icon_queue(self):
+        processed = 0
+        while self._icon_load_queue and processed < 3:
+            key, path = self._icon_load_queue.popleft()
+            self._queued_icon_paths.discard(key)
+            item = self._app_item_cache.get(key)
+            if item is not None:
+                item.setIcon(self.get_exe_icon(path))
+            processed += 1
+        if not self._icon_load_queue:
+            self._icon_timer.stop()
             
     # 保留旧方法名以防兼容性问题，但重定向
     def refresh_grid(self):
@@ -496,15 +802,17 @@ class FeatureStartWidget(QWidget):
 
     def _parse_bat_for_exe(self, bat_path):
         """解析 .bat/.cmd 文件，尝试找到它启动的 exe 文件"""
+        if not bat_path or os.path.abspath(bat_path).startswith("\\\\"):
+            return None
         try:
             # 尝试多种编码读取
             content = None
             for encoding in ['utf-8', 'gbk', 'cp936', 'latin-1']:
                 try:
                     with open(bat_path, 'r', encoding=encoding, errors='ignore') as f:
-                        content = f.read()
+                        content = f.read(MAX_BATCH_FILE_BYTES)
                     break
-                except:
+                except (OSError, UnicodeError):
                     continue
 
             if not content:
@@ -559,27 +867,30 @@ class FeatureStartWidget(QWidget):
 
     def _get_system_exe_path(self, name):
         """获取系统程序的完整路径"""
-        import shutil
+        found = shutil.which(name)
+        if found:
+            return os.path.normpath(found)
 
-        # 常见系统程序映射
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        system32 = os.path.join(system_root, "System32")
         system_apps = {
-            'notepad': r'C:\Windows\System32\notepad.exe',
-            'notepad.exe': r'C:\Windows\System32\notepad.exe',
-            'calc': r'C:\Windows\System32\calc.exe',
-            'calc.exe': r'C:\Windows\System32\calc.exe',
-            'calculator': r'C:\Windows\System32\calc.exe',
-            'taskmgr': r'C:\Windows\System32\Taskmgr.exe',
-            'taskmgr.exe': r'C:\Windows\System32\Taskmgr.exe',
-            'cmd': r'C:\Windows\System32\cmd.exe',
-            'cmd.exe': r'C:\Windows\System32\cmd.exe',
-            'regedit': r'C:\Windows\regedit.exe',
-            'regedit.exe': r'C:\Windows\regedit.exe',
-            'explorer': r'C:\Windows\explorer.exe',
-            'explorer.exe': r'C:\Windows\explorer.exe',
-            'powershell': r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
-            'powershell.exe': r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
-            'mspaint': r'C:\Windows\System32\mspaint.exe',
-            'mspaint.exe': r'C:\Windows\System32\mspaint.exe',
+            'notepad': os.path.join(system32, 'notepad.exe'),
+            'notepad.exe': os.path.join(system32, 'notepad.exe'),
+            'calc': os.path.join(system32, 'calc.exe'),
+            'calc.exe': os.path.join(system32, 'calc.exe'),
+            'calculator': os.path.join(system32, 'calc.exe'),
+            'taskmgr': os.path.join(system32, 'Taskmgr.exe'),
+            'taskmgr.exe': os.path.join(system32, 'Taskmgr.exe'),
+            'cmd': os.path.join(system32, 'cmd.exe'),
+            'cmd.exe': os.path.join(system32, 'cmd.exe'),
+            'regedit': os.path.join(system_root, 'regedit.exe'),
+            'regedit.exe': os.path.join(system_root, 'regedit.exe'),
+            'explorer': os.path.join(system_root, 'explorer.exe'),
+            'explorer.exe': os.path.join(system_root, 'explorer.exe'),
+            'powershell': os.path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+            'powershell.exe': os.path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+            'mspaint': os.path.join(system32, 'mspaint.exe'),
+            'mspaint.exe': os.path.join(system32, 'mspaint.exe'),
         }
 
         name_lower = name.lower()
@@ -591,178 +902,43 @@ class FeatureStartWidget(QWidget):
             if os.path.exists(path):
                 return path
 
-        # 尝试 shutil.which
-        found = shutil.which(name)
-        if found:
-            return found
-
         return None
 
-    def _extract_icon_with_extracticon(self, exe_path, save_path):
-        """使用 ExtractIconExW 提取图标"""
-        try:
-            import ctypes
-            from ctypes import wintypes
-            from PyQt6.QtGui import QImage, QPixmap
-
-            shell32 = ctypes.windll.shell32
-            user32 = ctypes.windll.user32
-            gdi32 = ctypes.windll.gdi32
-
-            # 提取图标
-            large_icons = (ctypes.c_void_p * 1)()
-            small_icons = (ctypes.c_void_p * 1)()
-
-            num_icons = shell32.ExtractIconExW(exe_path, 0, large_icons, small_icons, 1)
-
-            if num_icons == 0 or not large_icons[0]:
-                return False
-
-            hicon = large_icons[0]
-
-            # 获取图标信息
-            class ICONINFO(ctypes.Structure):
-                _fields_ = [
-                    ("fIcon", wintypes.BOOL),
-                    ("xHotspot", wintypes.DWORD),
-                    ("yHotspot", wintypes.DWORD),
-                    ("hbmMask", wintypes.HBITMAP),
-                    ("hbmColor", wintypes.HBITMAP)
-                ]
-
-            icon_info = ICONINFO()
-            if not user32.GetIconInfo(hicon, ctypes.byref(icon_info)):
-                user32.DestroyIcon(hicon)
-                if small_icons[0]:
-                    user32.DestroyIcon(small_icons[0])
-                return False
-
-            # 获取位图尺寸
-            class BITMAP(ctypes.Structure):
-                _fields_ = [
-                    ("bmType", wintypes.LONG),
-                    ("bmWidth", wintypes.LONG),
-                    ("bmHeight", wintypes.LONG),
-                    ("bmWidthBytes", wintypes.LONG),
-                    ("bmPlanes", wintypes.WORD),
-                    ("bmBitsPixel", wintypes.WORD),
-                    ("bmBits", ctypes.c_void_p)
-                ]
-
-            bmp = BITMAP()
-            success = False
-
-            if icon_info.hbmColor:
-                gdi32.GetObjectW(icon_info.hbmColor, ctypes.sizeof(BITMAP), ctypes.byref(bmp))
-                width = bmp.bmWidth
-                height = bmp.bmHeight
-
-                if width > 0 and height > 0:
-                    # 创建 DC
-                    hdc_screen = user32.GetDC(0)
-                    hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
-
-                    # BITMAPINFOHEADER
-                    class BITMAPINFOHEADER(ctypes.Structure):
-                        _fields_ = [
-                            ("biSize", wintypes.DWORD),
-                            ("biWidth", wintypes.LONG),
-                            ("biHeight", wintypes.LONG),
-                            ("biPlanes", wintypes.WORD),
-                            ("biBitCount", wintypes.WORD),
-                            ("biCompression", wintypes.DWORD),
-                            ("biSizeImage", wintypes.DWORD),
-                            ("biXPelsPerMeter", wintypes.LONG),
-                            ("biYPelsPerMeter", wintypes.LONG),
-                            ("biClrUsed", wintypes.DWORD),
-                            ("biClrImportant", wintypes.DWORD)
-                        ]
-
-                    bi = BITMAPINFOHEADER()
-                    bi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-                    bi.biWidth = width
-                    bi.biHeight = -height  # 自上而下
-                    bi.biPlanes = 1
-                    bi.biBitCount = 32
-                    bi.biCompression = 0
-
-                    # 获取像素数据
-                    buffer_size = width * height * 4
-                    buffer = (ctypes.c_ubyte * buffer_size)()
-
-                    gdi32.GetDIBits(hdc_mem, icon_info.hbmColor, 0, height,
-                                   ctypes.byref(buffer), ctypes.byref(bi), 0)
-
-                    # 创建 QImage 并保存
-                    img = QImage(bytes(buffer), width, height, width * 4, QImage.Format.Format_ARGB32)
-                    pixmap = QPixmap.fromImage(img)
-
-                    if not pixmap.isNull() and pixmap.width() > 1:
-                        pixmap.save(save_path, "PNG")
-                        success = True
-
-                    gdi32.DeleteDC(hdc_mem)
-                    user32.ReleaseDC(0, hdc_screen)
-
-            # 清理
-            if icon_info.hbmColor:
-                gdi32.DeleteObject(icon_info.hbmColor)
-            if icon_info.hbmMask:
-                gdi32.DeleteObject(icon_info.hbmMask)
-            user32.DestroyIcon(hicon)
-            if small_icons[0]:
-                user32.DestroyIcon(small_icons[0])
-
-            return success
-
-        except Exception as e:
-            print(f"ExtractIconExW failed for {exe_path}: {e}")
-
-        return False
-
     def get_exe_icon(self, exe_path):
-        """获取可执行文件的图标，优先从缓存加载"""
+        """使用 Qt 文件图标提供器获取图标，优先读取本地 PNG 缓存。"""
         if not exe_path:
-            return self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+            return self._default_app_icon
 
         original_path = exe_path
-
-        # 检查缓存（使用原始路径作为 key）
         cache_path = self._get_icon_cache_path(original_path)
         if os.path.exists(cache_path):
             pixmap = QPixmap(cache_path)
             if not pixmap.isNull() and pixmap.width() > 1:
                 return QIcon(pixmap)
+            try:
+                os.remove(cache_path)
+            except OSError:
+                pass
 
-        # 确定实际要提取图标的文件
         actual_exe_path = exe_path
-
-        # 如果路径不存在，尝试查找系统程序
         if not os.path.exists(exe_path):
             system_path = self._get_system_exe_path(exe_path)
             if system_path:
                 actual_exe_path = system_path
             else:
-                return self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+                return self._default_app_icon
 
-        # 如果是 .bat/.cmd 文件，尝试解析获取实际 exe
         if actual_exe_path.lower().endswith(('.bat', '.cmd')):
             parsed_exe = self._parse_bat_for_exe(actual_exe_path)
             if parsed_exe:
                 actual_exe_path = parsed_exe
 
-        # 提取图标
-        if os.path.exists(actual_exe_path):
-            # 方法1: 使用 ExtractIconExW
-            if self._extract_icon_with_extracticon(actual_exe_path, cache_path):
-                pixmap = QPixmap(cache_path)
-                if not pixmap.isNull() and pixmap.width() > 1:
-                    return QIcon(pixmap)
+        if os.path.abspath(actual_exe_path).startswith("\\\\"):
+            return self._default_app_icon
 
-            # 方法2: 使用 QFileIconProvider
+        if os.path.exists(actual_exe_path):
             file_info = QFileInfo(actual_exe_path)
-            icon_provider = QFileIconProvider()
-            icon = icon_provider.icon(file_info)
+            icon = self._file_icon_provider.icon(file_info)
 
             sizes_to_try = [QSize(256, 256), QSize(128, 128), QSize(64, 64), QSize(48, 48), QSize(32, 32)]
             best_pixmap = None
@@ -776,62 +952,57 @@ class FeatureStartWidget(QWidget):
             if best_pixmap and not best_pixmap.isNull() and best_pixmap.width() >= 32:
                 try:
                     best_pixmap.save(cache_path, "PNG")
-                except Exception as e:
-                    print(f"Failed to cache icon: {e}")
+                except Exception:
+                    pass
                 return QIcon(best_pixmap)
 
             if not icon.isNull():
                 return icon
 
-        return self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+        return self._default_app_icon
 
     def launch_app(self, path):
-        """启动应用程序（修复工作目录问题，并确保 bat/cmd 显示窗口）"""
+        """按文件类型启动；BAT/CMD/VBS 保持双击语义，PS1 直接用 PowerShell 运行。"""
+        spec = build_launch_spec(path, resolver=self._get_system_exe_path)
+        if spec is None:
+            message = f"找不到应用程序或系统命令：\n{path}"
+            self.update_status(message, error=True)
+            QMessageBox.warning(self, "启动失败", message)
+            return False
         try:
-            if os.path.exists(path):
-                # 获取文件扩展名
-                file_ext = os.path.splitext(path)[1].lower()
-
-                # 1. 对于 .bat 和 .cmd 文件
-                # 使用 os.startfile() 来确保它们在新命令行窗口中打开
-                if file_ext in ['.bat', '.cmd']:
-                    os.startfile(path)
-
-                # 2. 对于 .exe 文件
-                # 继续使用 Popen 以便能设置正确的工作目录(cwd)，这对于某些程序很重要
-                elif file_ext == '.exe':
-                    work_dir = os.path.dirname(os.path.abspath(path))
-                    subprocess.Popen(f'"{path}"', cwd=work_dir, shell=True)
-
-                # 3. 对于其他所有文件（如 .lnk, .txt, 文件夹快捷方式等）
-                # 使用 os.startfile() 通过系统关联打开
-                else:
-                    os.startfile(path)
+            if spec["kind"] == "startfile":
+                os.startfile(spec["path"], cwd=spec["cwd"])
             else:
-                # 4. 如果路径不存在，可能是系统命令（如 "notepad"）
-                # 这种情况直接运行
-                subprocess.Popen(path, shell=True)
-
-        except Exception as e:
-            QMessageBox.warning(self, "启动失败", f"无法启动应用程序:\n{path}\n\n错误信息:\n{e}")
+                subprocess.Popen(
+                    spec["args"],
+                    cwd=spec["cwd"],
+                    shell=False,
+                    creationflags=spec["creationflags"],
+                )
+            self.update_status(f"已启动：{path}")
+            return True
+        except Exception as exc:
+            self.update_status(f"启动失败：{exc}", error=True)
+            QMessageBox.warning(self, "启动失败", f"无法启动应用程序:\n{path}\n\n错误信息:\n{exc}")
+            return False
     # --- 收藏网址相关功能 ---
 
     def _get_favicon_cache_path(self, url):
         """获取 favicon 缓存路径"""
         import hashlib
-        from urllib.parse import urlparse
-
-        parsed = urlparse(url)
-        domain = parsed.netloc.replace(':', '_').replace('.', '_')
-        url_hash = hashlib.md5(url.encode()).hexdigest()[:8]
-        return os.path.join(FAVICON_CACHE_DIR, f"{domain}_{url_hash}.png")
+        url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+        return os.path.join(FAVICON_CACHE_DIR, f"{url_hash}.png")
 
     def _download_favicon(self, url):
         """异步下载 favicon"""
+        if not self._downloads_enabled or self._closing:
+            return
         cache_path = self._get_favicon_cache_path(url)
 
-        if os.path.exists(cache_path):
-            return  # 已缓存
+        if favicon_cache_is_fresh(
+            cache_path, ttl_seconds=FAVICON_CACHE_TTL_SECONDS
+        ):
+            return
 
         if url in self._active_favicon_urls or url in self._pending_favicon_downloads:
             return
@@ -840,18 +1011,29 @@ class FeatureStartWidget(QWidget):
         self._start_pending_favicon_downloads()
 
     def _start_pending_favicon_downloads(self):
-        while len(self._favicon_threads) < self._max_favicon_threads and self._pending_favicon_downloads:
-            next_url = self._pending_favicon_downloads.pop(0)
+        if not self._downloads_enabled or self._closing:
+            return
+        while (
+            len(self._favicon_threads) < self._max_favicon_threads
+            and self._pending_favicon_downloads
+        ):
+            next_url = self._pending_favicon_downloads.popleft()
             if next_url in self._active_favicon_urls:
                 continue
 
             cache_path = self._get_favicon_cache_path(next_url)
-            if os.path.exists(cache_path):
+            if favicon_cache_is_fresh(cache_path):
                 continue
+            if os.path.exists(cache_path):
+                try:
+                    os.remove(cache_path)
+                except OSError:
+                    continue
 
             downloader = FaviconDownloader(next_url, cache_path)
             downloader._start_url = next_url
             downloader.favicon_downloaded.connect(self._on_favicon_downloaded)
+            downloader.download_failed.connect(self._on_favicon_failed)
 
             self._active_favicon_urls.add(next_url)
             self._favicon_threads.append(downloader)
@@ -866,7 +1048,18 @@ class FeatureStartWidget(QWidget):
         start_url = getattr(thread, "_start_url", None)
         if start_url in self._active_favicon_urls:
             self._active_favicon_urls.remove(start_url)
-        self._start_pending_favicon_downloads()
+        should_retry = (
+            getattr(thread, "cancelled", False)
+            and self._downloads_enabled
+            and not self._closing
+            and start_url
+            and not favicon_cache_is_fresh(self._get_favicon_cache_path(start_url))
+        )
+        thread.deleteLater()
+        if should_retry and start_url not in self._pending_favicon_downloads:
+            self._pending_favicon_downloads.append(start_url)
+        if self._downloads_enabled and not self._closing:
+            self._start_pending_favicon_downloads()
 
     def _on_favicon_downloaded(self, url, local_path):
         """favicon 下载完成后更新列表"""
@@ -876,6 +1069,15 @@ class FeatureStartWidget(QWidget):
         pixmap = QPixmap(local_path)
         if not pixmap.isNull():
             item.setIcon(QIcon(pixmap.scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
+        else:
+            try:
+                os.remove(local_path)
+            except OSError:
+                pass
+
+    def _on_favicon_failed(self, url, message):
+        if self._downloads_enabled and not self._closing:
+            self.update_status(f"无法获取网站图标：{url}（{message}）", error=True)
 
     def refresh_bookmark_list(self):
         """刷新书签列表"""
@@ -902,16 +1104,24 @@ class FeatureStartWidget(QWidget):
 
             # 尝试加载缓存的 favicon
             favicon_path = self._get_favicon_cache_path(url)
-            if os.path.exists(favicon_path):
+            if favicon_cache_is_fresh(favicon_path):
                 pixmap = QPixmap(favicon_path)
                 if not pixmap.isNull():
                     item.setIcon(QIcon(pixmap.scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
                 else:
-                    # 缓存文件无效，使用默认图标
                     item.setIcon(self._default_net_icon)
+                    try:
+                        os.remove(favicon_path)
+                    except OSError:
+                        pass
+                    self._download_favicon(url)
             else:
-                # 使用默认图标，并异步下载 favicon
                 item.setIcon(self._default_net_icon)
+                if os.path.exists(favicon_path):
+                    try:
+                        os.remove(favicon_path)
+                    except OSError:
+                        pass
                 self._download_favicon(url)
 
             item.setData(Qt.ItemDataRole.UserRole, bookmark)
@@ -962,35 +1172,38 @@ class FeatureStartWidget(QWidget):
 
         if dialog.exec() == 1:
             name = name_edit.text().strip()
-            url = url_edit.text().strip()
+            url = normalize_bookmark_url(url_edit.text())
 
             if not name:
                 QMessageBox.warning(self, "错误", "请输入名称")
                 return
             if not url:
-                QMessageBox.warning(self, "错误", "请输入网址")
+                QMessageBox.warning(self, "错误", "请输入有效且不含用户名密码的 HTTP/HTTPS 网址")
                 return
-
-            # 自动添加 https:// 前缀
-            if not url.startswith(('http://', 'https://')):
-                url = 'https://' + url
 
             if not hasattr(self, 'bookmarks'):
                 self.bookmarks = []
 
+            if any(bookmark.get("url") == url for bookmark in self.bookmarks):
+                QMessageBox.warning(self, "提示", "该网址已在列表中")
+                return
             self.bookmarks.append({"name": name, "url": url})
-            self.save_data()
-            self.refresh_bookmark_list()
+            if self.save_data():
+                self.refresh_bookmark_list()
 
     def open_bookmark(self, item):
         """打开书签"""
-        from PyQt6.QtGui import QDesktopServices
-        from PyQt6.QtCore import QUrl
-
         data = item.data(Qt.ItemDataRole.UserRole)
         if data and 'url' in data:
-            url = data['url']
-            QDesktopServices.openUrl(QUrl(url))
+            url = normalize_bookmark_url(data['url'])
+            if not url or not QDesktopServices.openUrl(QUrl(url)):
+                message = f"系统无法打开网址：\n{data.get('url', '')}"
+                self.update_status(message, error=True)
+                QMessageBox.warning(self, "打开失败", message)
+                return False
+            self.update_status(f"已打开：{url}")
+            return True
+        return False
 
     def remove_bookmark(self, bookmark_data):
         """移除书签"""
@@ -1034,6 +1247,7 @@ class FeatureStartWidget(QWidget):
         file_path, _ = QFileDialog.getOpenFileName(self, "选择文件", last_path, "All Files (*)")
         if not file_path:
             return
+        file_path = normalize_local_path(file_path)
 
         StateManager().set_last_path("start_file", os.path.dirname(file_path))
 
@@ -1041,15 +1255,15 @@ class FeatureStartWidget(QWidget):
         name, ok = QInputDialog.getText(self, "文件名称", "请输入显示名称:", text=base_name)
         
         if ok and name:
-             # 检查重复
+            # 检查重复
             for f in self.folders:
-                if f['path'] == file_path:
+                if local_path_key(f.get('path', '')) == local_path_key(file_path):
                     QMessageBox.warning(self, "提示", "该文件已在列表中")
                     return
 
             self.folders.append({"name": name, "path": file_path, "type": "file"})
-            self.save_data()
-            self.refresh_folder_list()
+            if self.save_data():
+                self.refresh_folder_list()
 
     def add_new_folder(self):
         """添加新文件夹"""
@@ -1057,6 +1271,7 @@ class FeatureStartWidget(QWidget):
         folder_path = QFileDialog.getExistingDirectory(self, "选择文件夹", last_path)
         if not folder_path:
             return
+        folder_path = normalize_local_path(folder_path)
 
         StateManager().set_last_path("start_folder", folder_path)
 
@@ -1068,13 +1283,13 @@ class FeatureStartWidget(QWidget):
         if ok and name:
             # 检查重复
             for f in self.folders:
-                if f['path'] == folder_path:
+                if local_path_key(f.get('path', '')) == local_path_key(folder_path):
                     QMessageBox.warning(self, "提示", "该文件夹已在列表中")
                     return
 
             self.folders.append({"name": name, "path": folder_path, "type": "folder"})
-            self.save_data()
-            self.refresh_folder_list()
+            if self.save_data():
+                self.refresh_folder_list()
 
     def remove_folder(self, folder_data):
         """移除文件夹/文件"""
@@ -1088,8 +1303,9 @@ class FeatureStartWidget(QWidget):
                 self.refresh_folder_list()
 
     def _remove_folder_by_path(self, target_path):
+        target_key = local_path_key(target_path)
         for folder_data in self.folders:
-            if folder_data.get("path", "") == target_path:
+            if local_path_key(folder_data.get("path", "")) == target_key:
                 self.remove_folder(folder_data)
                 return
 
@@ -1099,7 +1315,7 @@ class FeatureStartWidget(QWidget):
         if folder_data and 'path' in folder_data:
             path = folder_data['path']
             if os.path.exists(path):
-                os.startfile(path)
+                self.launch_app(path)
             else:
                 QMessageBox.warning(self, "错误", f"路径不存在:\n{path}")
 
@@ -1112,10 +1328,11 @@ class FeatureStartWidget(QWidget):
         for folder in self.folders:
             name = folder.get("name", "Unknown")
             path = folder.get("path", "")
-            if not path or path in seen:
+            key = local_path_key(path)
+            if not path or key in seen:
                 continue
-            seen.add(path)
-            folder_keys.append(path)
+            seen.add(key)
+            folder_keys.append(key)
 
             # 简单判断图标
             icon = QStyle.StandardPixmap.SP_DirIcon
@@ -1124,7 +1341,7 @@ class FeatureStartWidget(QWidget):
             elif not os.path.exists(path) and folder.get("type") == "file":
                 icon = QStyle.StandardPixmap.SP_FileIcon
 
-            refs = self._folder_item_cache.get(path)
+            refs = self._folder_item_cache.get(key)
             if refs is None:
                 item = QListWidgetItem()
                 item.setSizeHint(QSize(0, 60))
@@ -1174,7 +1391,7 @@ class FeatureStartWidget(QWidget):
                     "name_label": name_label,
                     "path_label": path_label,
                 }
-                self._folder_item_cache[path] = refs
+                self._folder_item_cache[key] = refs
                 self.folder_list.setItemWidget(item, widget)
             else:
                 item = refs["item"]
@@ -1258,67 +1475,61 @@ class FeatureStartWidget(QWidget):
         if os.path.isdir(path):
             # 检查重复
             for f in self.folders:
-                if f['path'] == path: return  # 已存在则跳过
+                if local_path_key(f.get('path', '')) == local_path_key(path):
+                    return
 
             self.folders.append({"name": name, "path": path, "type": "folder"})
-            self.save_data()
-            self.refresh_folder_list()
-            # 自动切换到文件夹页
-            self.side_menu.setCurrentRow(2)
+            if self.save_data():
+                self.refresh_folder_list()
+                self.side_menu.setCurrentRow(2)
 
-            # --- 情况 B: 可执行文件 (.exe, .bat, .cmd, .lnk) ---
-        elif path.lower().endswith(('.exe', '.bat', '.cmd', '.lnk')):
+            # --- 情况 B: 可执行/脚本/快捷方式 (.exe, .bat, .cmd, .lnk, .vbs, .ps1) ---
+        elif path.lower().endswith(tuple(APP_EXTENSIONS)):
             # 检查重复
             for app in self.apps:
-                if app['path'] == path: return
+                if local_path_key(app.get('path', '')) == local_path_key(path):
+                    return
 
             self.apps.append({"name": name, "path": path})
-            self.save_data()
-            self.refresh_apps_list()
-            # 自动切换到应用页
-            self.side_menu.setCurrentRow(0)
+            if self.save_data():
+                self.refresh_apps_list()
+                self.side_menu.setCurrentRow(0)
 
         # --- 情况 C: 其他文件 (加入到文件夹/文件列表) ---
         else:
             # 检查重复
             for f in self.folders:
-                if f['path'] == path: return
+                if local_path_key(f.get('path', '')) == local_path_key(path):
+                    return
 
             # 使用全名(带扩展名)
             full_name = os.path.basename(path)
             self.folders.append({"name": full_name, "path": path, "type": "file"})
-            self.save_data()
-            self.refresh_folder_list()
-            self.side_menu.setCurrentRow(2)
+            if self.save_data():
+                self.refresh_folder_list()
+                self.side_menu.setCurrentRow(2)
 
     def _process_dropped_url(self, url):
         """处理拖入的网址"""
-        # 简单的清理
-        if url.startswith('www.'):
-            url = 'https://' + url
-
-        # 尝试从 URL 获取默认名称 (域名)
-        try:
-            from urllib.parse import urlparse
-            parsed = urlparse(url)
-            name = parsed.netloc
-            if not name:
-                name = "新书签"
-        except:
-            name = "新书签"
+        url = normalize_bookmark_url(url)
+        if not url:
+            self.update_status("拖入的网址不是有效的 HTTP/HTTPS 地址", error=True)
+            return
+        name = QUrl(url).host() or "新书签"
 
         # 检查重复
         if not hasattr(self, 'bookmarks'):
             self.bookmarks = []
 
         for bm in self.bookmarks:
-            if bm['url'] == url: return
+            if bm.get('url') == url:
+                self.update_status("该网址已在列表中")
+                return
 
         self.bookmarks.append({"name": name, "url": url})
-        self.save_data()
-        self.refresh_bookmark_list()
-        # 自动切换到书签页
-        self.side_menu.setCurrentRow(1)
+        if self.save_data():
+            self.refresh_bookmark_list()
+            self.side_menu.setCurrentRow(1)
 def get_feature(): # 定义一个函数，用于返回此功能模块的信息
     return { # 返回一个字典
         'name': '一键启动', # 功能名称

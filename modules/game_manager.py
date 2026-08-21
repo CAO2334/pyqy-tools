@@ -33,60 +33,59 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QPushButton, QScrollArea,
                              QDialog, QLineEdit, QCheckBox, QFormLayout, QListWidget,
                              QListWidgetItem, QGroupBox, QFileIconProvider, QTableWidget,
                              QTableWidgetItem, QHeaderView, QAbstractItemView, QProgressBar, QMenu,
-                             QComboBox, QTextEdit, QInputDialog, QSystemTrayIcon)
-from PyQt6.QtCore import Qt, QPoint, QRect, QSize, QThread, pyqtSignal, QFileInfo, QTimer
+                             QComboBox, QTextEdit, QInputDialog, QSystemTrayIcon, QApplication)
+from PyQt6.QtWidgets import QSplitter, QSizePolicy
+from PyQt6.QtCore import Qt, QPoint, QRect, QSize, QThread, pyqtSignal, QFileInfo, QTimer, QObject
 from PyQt6.QtGui import QPixmap, QDragEnterEvent, QDropEvent, QAction
 
 # Import Metadata Manager
 from .metadata.manager import MetadataManager, MetadataWorker
+from .game_library.launcher import executable_command, steam_run_uri
+from .game_library.images import download_image
+from .game_library.metadata_merge import (
+    apply_metadata as apply_metadata_to_record,
+    metadata_match_score,
+)
+from .game_library.models import Game as DomainGame
+from .game_library.repository import GameLibraryConfig, GameRepository
+from .game_library.steam_local import SteamLocalScanner
+from .game_library.steam_web import SteamWebApiClient
 
 # Import Settings Dialog
 from .settings_dialog import GlobalSettingsDialog
-from .config_manager import BASE_DIR as APP_BASE_DIR, CACHE_DIR, ensure_dirs
+from .shell_gateway import ShellGateway
+from .config_manager import (
+    BASE_DIR as APP_BASE_DIR,
+    CACHE_DIR,
+    ConfigManager as AppConfigManager,
+    ensure_dirs,
+)
 
 # Configuration for data storage
 # Always anchor cache/config paths to the application directory instead of cwd.
 DATA_DIR = CACHE_DIR
 GAMES_JSON_PATH = os.path.join(DATA_DIR, 'games.json')
 CONFIG_JSON_PATH = os.path.join(DATA_DIR, 'config.json')
+GAME_CONFIG_JSON_PATH = os.path.join(DATA_DIR, 'game_library_config.json')
 
 # Ensure the data directory exists
 ensure_dirs()
 os.makedirs(DATA_DIR, exist_ok=True)
 
-class ConfigManager:
+class ConfigManager(GameLibraryConfig):
     def __init__(self):
-        self.config = {
-            "search_extensions": ['.xp3', '.arc', '.dat', '.ini', '.dll', '.txt', '.pac', '.noa', '.sh', '.bin', '.pck'],
-            "recursive_search": False,
-            "magpie_path": "",
-            "le_default_path": "",
-            "overwrite_names": False
-        }
-        self.load_config()
-
-    def load_config(self):
-        if os.path.exists(CONFIG_JSON_PATH):
-            try:
-                with open(CONFIG_JSON_PATH, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    self.config.update(data)
-            except Exception as e:
-                print(f"Error loading config: {e}")
-
-    def save_config(self):
-        try:
-            with open(CONFIG_JSON_PATH, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, indent=4, ensure_ascii=False)
-        except Exception as e:
-            print(f"Error saving config: {e}")
+        self.app_config = AppConfigManager()
+        super().__init__(GAME_CONFIG_JSON_PATH, legacy_path=CONFIG_JSON_PATH)
 
     def get(self, key, default=None):
-        return self.config.get(key, default)
+        if key in self.config:
+            return super().get(key, default)
+        return self.app_config.get(key, default)
 
     def set(self, key, value):
-        self.config[key] = value
-        self.save_config()
+        if key in self.config:
+            return super().set(key, value)
+        return self.app_config.set(key, value)
 
 
 
@@ -784,12 +783,21 @@ class AnnualReportDialog(QDialog):
 
 
 class PendingGame:
-    def __init__(self, title, exe_path, working_dir, icon_path=None, is_archive=False):
+    def __init__(
+        self,
+        title,
+        exe_path,
+        working_dir,
+        icon_path=None,
+        is_archive=False,
+        media_kind="game",
+    ):
         self.title = title
         self.exe_path = exe_path
         self.working_dir = working_dir
         self.icon_path = icon_path
         self.is_archive = is_archive
+        self.media_kind = media_kind
 
 
 class SteamHelper:
@@ -802,119 +810,26 @@ class SteamHelper:
     @staticmethod
     def find_steam_path():
         """查找 Steam 安装路径"""
-        import winreg
-        try:
-            # 尝试从注册表获取 Steam 路径
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam")
-            steam_path, _ = winreg.QueryValueEx(key, "SteamPath")
-            winreg.CloseKey(key)
-            if os.path.exists(steam_path):
-                return steam_path
-        except:
-            pass
-
-        # 常见安装位置
-        common_paths = [
-            r"C:\Program Files (x86)\Steam",
-            r"C:\Program Files\Steam",
-            r"D:\Steam",
-            r"E:\Steam",
-        ]
-        for path in common_paths:
-            if os.path.exists(path):
-                return path
-        return None
+        return SteamLocalScanner.find_steam_path()
 
     @staticmethod
     def get_steam_library_folders(steam_path):
         """获取所有 Steam 库文件夹"""
-        folders = [os.path.join(steam_path, "steamapps")]
-
-        # 解析 libraryfolders.vdf
-        vdf_path = os.path.join(steam_path, "steamapps", "libraryfolders.vdf")
-        if os.path.exists(vdf_path):
-            try:
-                with open(vdf_path, 'r', encoding='utf-8') as f:
-                    content = f.read()
-
-                # 简单解析 VDF 格式
-                import re
-                paths = re.findall(r'"path"\s*"([^"]+)"', content)
-                for p in paths:
-                    steamapps = os.path.join(p.replace("\\\\", "\\"), "steamapps")
-                    if os.path.exists(steamapps) and steamapps not in folders:
-                        folders.append(steamapps)
-            except Exception as e:
-                print(f"Error parsing libraryfolders.vdf: {e}")
-
-        return folders
+        return SteamLocalScanner.library_folders(steam_path)
 
     @staticmethod
     def scan_steam_games(steam_path=None):
         """扫描 Steam 游戏库，返回游戏列表"""
-        if not steam_path:
-            steam_path = SteamHelper.find_steam_path()
-
-        if not steam_path:
-            return []
-
-        games = []
-        library_folders = SteamHelper.get_steam_library_folders(steam_path)
-
-        for folder in library_folders:
-            # 扫描 appmanifest 文件
-            if not os.path.exists(folder):
-                continue
-
-            for filename in os.listdir(folder):
-                if filename.startswith("appmanifest_") and filename.endswith(".acf"):
-                    acf_path = os.path.join(folder, filename)
-                    game_info = SteamHelper.parse_appmanifest(acf_path, folder)
-                    if game_info:
-                        games.append(game_info)
-
-        return games
+        return [
+            item.to_dict()
+            for item in SteamLocalScanner().scan(steam_path)
+        ]
 
     @staticmethod
     def parse_appmanifest(acf_path, steamapps_folder):
         """解析 appmanifest_*.acf 文件"""
-        try:
-            with open(acf_path, 'r', encoding='utf-8') as f:
-                content = f.read()
-
-            import re
-
-            # 提取 AppID
-            app_id_match = re.search(r'"appid"\s*"(\d+)"', content)
-            if not app_id_match:
-                return None
-            app_id = app_id_match.group(1)
-
-            # 提取游戏名称
-            name_match = re.search(r'"name"\s*"([^"]+)"', content)
-            name = name_match.group(1) if name_match else f"Steam Game {app_id}"
-
-            # 提取安装目录
-            installdir_match = re.search(r'"installdir"\s*"([^"]+)"', content)
-            if not installdir_match:
-                return None
-            installdir = installdir_match.group(1)
-
-            game_path = os.path.join(steamapps_folder, "common", installdir)
-
-            # 检查游戏是否已安装
-            if not os.path.exists(game_path):
-                return None
-
-            return {
-                "app_id": app_id,
-                "name": name,
-                "install_path": game_path,
-                "steamapps_folder": steamapps_folder
-            }
-        except Exception as e:
-            print(f"Error parsing {acf_path}: {e}")
-            return None
+        item = SteamLocalScanner.parse_manifest(acf_path, steamapps_folder)
+        return item.to_dict() if item else None
 
     @staticmethod
     def get_header_url(app_id):
@@ -929,34 +844,11 @@ class SteamHelper:
     @staticmethod
     def launch_steam_game(app_id):
         """通过 Steam 启动游戏"""
-        steam_url = f"steam://rungameid/{app_id}"
-        os.startfile(steam_url)
+        os.startfile(steam_run_uri(app_id))
 
     @staticmethod
     def search_steam_app_id(game_title):
-        """通过游戏名称搜索 Steam AppID (使用 Steam Store API)"""
-        try:
-            import urllib.request
-            import urllib.parse
-
-            # 使用 Steam Store 搜索 API
-            search_url = f"https://store.steampowered.com/api/storesearch/?term={urllib.parse.quote(game_title)}&cc=us&l=en"
-
-            req = urllib.request.Request(search_url, headers={
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            })
-
-            with urllib.request.urlopen(req, timeout=10) as response:
-                data = json.loads(response.read().decode('utf-8'))
-
-            if data.get('total', 0) > 0:
-                items = data.get('items', [])
-                if items:
-                    # 返回第一个结果
-                    return items[0].get('id')
-        except Exception as e:
-            print(f"Steam search failed for '{game_title}': {e}")
-
+        """Deprecated synchronous helper; use the Steam metadata worker."""
         return None
 
 
@@ -969,6 +861,11 @@ class SteamHeaderDownloader(QThread):
         self.game_id = game_id
         self.app_id = app_id
         self.save_dir = save_dir
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+        self.requestInterruption()
 
     def run(self):
         try:
@@ -988,18 +885,17 @@ class SteamHeaderDownloader(QThread):
 
             for url in urls:
                 try:
-                    req = urllib.request.Request(url, headers={
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-                    })
-                    with urllib.request.urlopen(req, timeout=15) as response:
-                        data = response.read()
-                        if len(data) > 1000:  # 有效图片
-                            with open(save_path, 'wb') as f:
-                                f.write(data)
-                            self.finished.emit(self.game_id, save_path)
-                            return
-                except:
-                    continue
+                    result = download_image(
+                        url,
+                        save_path,
+                        timeout=15,
+                        cancelled=lambda: self._cancelled or self.isInterruptionRequested(),
+                    )
+                except Exception:
+                    result = ""
+                if result:
+                    self.finished.emit(self.game_id, result)
+                    return
 
             self.finished.emit(self.game_id, "")
         except Exception as e:
@@ -1007,123 +903,12 @@ class SteamHeaderDownloader(QThread):
             self.finished.emit(self.game_id, "")
 
 
-class Game:
-    def __init__(self, title, exe_path, game_id=None, working_dir=None, icon_path=None,
-                 play_time=0.0, last_played=None, use_locale_emulator=False,
-                 le_path="", command_args="", description="", run_as_admin=False,
-                 developer="", tags=None, scraped_id=None, source="local",
-                 executable_confirmed=False, use_magpie=False,
-                 high_dpi_scaling=False, text_folder_path=None,
-                 target_process_name=None, is_favorite=False, is_archive=False,
-                 characters=None, play_history=None,
-                 steam_app_id=None, steam_header_path=None):
-        self.id = game_id if game_id else str(uuid.uuid4())
-        self.title = title
-        self.exe_path = exe_path
-        self.working_dir = working_dir if working_dir else os.path.dirname(exe_path)
-        self.icon_path = icon_path
-        self.play_time = play_time
-        self.last_played = last_played
-        self.use_locale_emulator = use_locale_emulator
-        self.le_path = le_path
-        self.command_args = command_args
-        self.description = description
-        self.run_as_admin = run_as_admin
-        self.developer = developer
-        self.tags = tags if tags else []
-        self.is_favorite = is_favorite
-        self.scraped_id = scraped_id
-        self.source = source
-        self.executable_confirmed = executable_confirmed
-        self.use_magpie = use_magpie
-        self.high_dpi_scaling = high_dpi_scaling
-        self.text_folder_path = text_folder_path if text_folder_path else self.working_dir
-        self.target_process_name = target_process_name
-        self.is_archive = is_archive
-        self.characters = characters if characters else []  # List of GameCharacter dicts
-        self.play_history = play_history if play_history else []  # List of PlaySession dicts
-        # Steam 集成
-        self.steam_app_id = steam_app_id  # Steam AppID
-        self.steam_header_path = steam_header_path  # Steam header 图片本地路径
+Game = DomainGame
 
-    def to_dict(self):
-        """Serialize Game object to dictionary."""
-        return {
-            "id": self.id,
-            "title": self.title,
-            "exe_path": self.exe_path,
-            "working_dir": self.working_dir,
-            "icon_path": self.icon_path,
-            "play_time": self.play_time,
-            "last_played": self.last_played,
-            "use_locale_emulator": self.use_locale_emulator,
-            "le_path": self.le_path,
-            "command_args": self.command_args,
-            "description": self.description,
-            "run_as_admin": self.run_as_admin,
-            "developer": self.developer,
-            "tags": self.tags,
-            "is_favorite": self.is_favorite,
-            "scraped_id": self.scraped_id,
-            "source": self.source,
-            "executable_confirmed": self.executable_confirmed,
-            "use_magpie": self.use_magpie,
-            "high_dpi_scaling": self.high_dpi_scaling,
-            "text_folder_path": self.text_folder_path,
-            "target_process_name": self.target_process_name,
-            "is_archive": self.is_archive,
-            "characters": self.characters,
-            "play_history": self.play_history,
-            "steam_app_id": self.steam_app_id,
-            "steam_header_path": self.steam_header_path
-        }
 
-    @staticmethod
-    def from_dict(data):
-        """Create Game object from dictionary."""
-        return Game(
-            title=data.get("title", ""),
-            exe_path=data.get("exe_path", ""),
-            game_id=data.get("id"),
-            working_dir=data.get("working_dir"),
-            icon_path=data.get("icon_path"),
-            play_time=data.get("play_time", 0.0),
-            last_played=data.get("last_played"),
-            use_locale_emulator=data.get("use_locale_emulator", False),
-            le_path=data.get("le_path", ""),
-            command_args=data.get("command_args", ""),
-            description=data.get("description", ""),
-            run_as_admin=data.get("run_as_admin", False),
-            developer=data.get("developer", ""),
-            tags=data.get("tags", []),
-            is_favorite=data.get("is_favorite", False),
-            scraped_id=data.get("scraped_id"),
-            source=data.get("source", "local"),
-            executable_confirmed=data.get("executable_confirmed", False),
-            use_magpie=data.get("use_magpie", False),
-            high_dpi_scaling=data.get("high_dpi_scaling", False),
-            text_folder_path=data.get("text_folder_path"),
-            target_process_name=data.get("target_process_name"),
-            is_archive=data.get("is_archive", False),
-            characters=data.get("characters", []),
-            play_history=data.get("play_history", []),
-            steam_app_id=data.get("steam_app_id"),
-            steam_header_path=data.get("steam_header_path")
-        )
-
-    def add_play_session(self, start_time, end_time, duration):
-        """Add a new play session to history."""
-        session = {
-            "start_time": start_time.isoformat() if hasattr(start_time, 'isoformat') else str(start_time),
-            "end_time": end_time.isoformat() if hasattr(end_time, 'isoformat') else str(end_time),
-            "duration": duration
-        }
-        self.play_history.append(session)
-        # Also update total play_time
-        self.play_time += duration
-
-class AutoMetadataScheduler(QWidget): # Using QWidget just for QObject capabilities conveniently or QObject
+class AutoMetadataScheduler(QObject):
     game_updated = pyqtSignal(str) # game_id
+    status_changed = pyqtSignal(str)
 
     def __init__(self, game_manager):
         super().__init__()
@@ -1144,6 +929,18 @@ class AutoMetadataScheduler(QWidget): # Using QWidget just for QObject capabilit
         if not self.is_processing and self.queue:
             self.process_next()
 
+    def stop(self):
+        self.is_paused = True
+        self.queue.clear()
+        for worker_name in ("current_worker", "details_worker", "img_worker"):
+            worker = getattr(self, worker_name, None)
+            if worker and worker.isRunning():
+                cancel = getattr(worker, "cancel", None)
+                if callable(cancel):
+                    cancel()
+                else:
+                    worker.requestInterruption()
+
     def queue_game(self, game):
         if not any(g.id == game.id for g in self.queue):
             self.queue.append(game)
@@ -1159,7 +956,11 @@ class AutoMetadataScheduler(QWidget): # Using QWidget just for QObject capabilit
 
         # Start Search
         # We need a MetadataWorker. Note that GameManager has create_metadata_worker
-        self.current_worker = self.game_manager.create_metadata_worker(self.current_game.title, self.current_game.exe_path)
+        self.current_worker = self.game_manager.create_metadata_worker(
+            self.current_game.title,
+            self.current_game.exe_path,
+            media_kind=self.current_game.media_kind,
+        )
         self.current_worker.search_finished.connect(self.on_search_finished)
         self.current_worker.start()
 
@@ -1168,15 +969,33 @@ class AutoMetadataScheduler(QWidget): # Using QWidget just for QObject capabilit
             self.finalize_current_game(updated=False)
             return
 
-        # Pick best result (first one for now)
-        meta = results[0]
+        strong_matches = []
+        seen_sources = set()
+        for candidate in results:
+            confidence = metadata_match_score(self.current_game, candidate)
+            source_key = str(candidate.source or "").casefold()
+            if confidence >= 0.88 and source_key not in seen_sources:
+                strong_matches.append(candidate)
+                seen_sources.add(source_key)
+        if not strong_matches:
+            self.status_changed.emit(
+                f"“{self.current_game.title}”匹配置信度较低，请手动确认元数据"
+            )
+            self.finalize_current_game(updated=False)
+            return
+        meta = strong_matches[0]
         self._pending_meta = meta  # Store for later use
-
-        print(f"[DEBUG] Search found result: {meta.title} from {meta.source}, id={meta.source_id}")
+        if len(strong_matches) > 1:
+            self.details_worker = MetadataWorker(self.game_manager.metadata_manager)
+            self.details_worker.details_many_finished.connect(self.on_details_many_finished)
+            self.details_worker.get_details_many(
+                strong_matches,
+                media_kind=self.current_game.media_kind,
+            )
+            return
 
         # Now fetch details to get characters
         if meta.source and meta.source_id:
-            print(f"[DEBUG] Fetching details for characters...")
             self.details_worker = MetadataWorker(self.game_manager.metadata_manager)
             self.details_worker.details_finished.connect(self.on_details_finished)
             self.details_worker.get_details(meta.source, meta.source_id)
@@ -1187,12 +1006,26 @@ class AutoMetadataScheduler(QWidget): # Using QWidget just for QObject capabilit
     def on_details_finished(self, detailed_meta):
         """Handle details fetch completion."""
         if detailed_meta:
-            print(f"[DEBUG] Details fetched, characters: {len(detailed_meta.characters) if detailed_meta.characters else 0}")
             self._apply_metadata(detailed_meta)
         else:
             # Fall back to search result
-            print("[DEBUG] Details fetch failed, using search result")
             self._apply_metadata(self._pending_meta)
+
+    def on_details_many_finished(self, detailed_records):
+        if not detailed_records:
+            self._apply_metadata(self._pending_meta)
+            return
+        preferred_source = (
+            "Steam"
+            if self.current_game.media_kind == "game"
+            else "VNDB"
+        )
+        merged = self.game_manager.metadata_manager.merge_records_with_preferences(
+            detailed_records,
+            field_sources=getattr(self.current_game, "field_sources", {}),
+            primary_source=preferred_source,
+        )
+        self._apply_metadata(merged or self._pending_meta)
 
     def _apply_metadata(self, meta):
         """Apply metadata to current game."""
@@ -1202,27 +1035,7 @@ class AutoMetadataScheduler(QWidget): # Using QWidget just for QObject capabilit
 
         # Update Game
         game = self.current_game
-        game.developer = meta.developer
-        game.description = meta.summary
-        game.scraped_id = meta.source_id
-        game.source = meta.source
-
-        # 如果新元数据有角色，则覆盖；如果没有，则清空
-        if hasattr(meta, 'characters') and meta.characters:
-            print(f"[DEBUG] Applying {len(meta.characters)} characters to game")
-            game.characters = [c.to_dict() if hasattr(c, 'to_dict') else c for c in meta.characters]
-        else:
-            print("[DEBUG] No characters in new metadata, clearing existing characters.")
-            game.characters = [] # 修正：显式清空旧的角色数据
-
-        # Update tags if available
-        # 同样地，如果新元数据没有标签，也应该考虑清空旧标签
-        if hasattr(meta, 'tags') and meta.tags:
-            print(f"[DEBUG] Applying {len(meta.tags)} tags to game: {meta.tags}")
-            game.tags = meta.tags
-        else:
-            print("[DEBUG] No tags in new metadata, clearing existing tags.")
-            game.tags = []
+        apply_metadata_to_record(game, meta, overwrite=True)
 
         # Handle Cover
         if meta.cover_url:
@@ -1249,16 +1062,38 @@ class AutoMetadataScheduler(QWidget): # Using QWidget just for QObject capabilit
         if updated:
             self.game_manager.save_games()
             self.game_updated.emit(self.current_game.id)
+            self.status_changed.emit(f"已更新“{self.current_game.title}”的元数据")
 
         self.is_processing = False
         self.current_game = None
         self.process_next()
 
 class GameManager:
+    ONLINE_METADATA_SOURCES = (
+        ("全部", "全部"),
+        ("Steam", "Steam"),
+        ("Bangumi", "Bangumi"),
+        ("VNDB", "VNDB"),
+        ("Ymgal", "Ymgal"),
+    )
+    OFFLINE_METADATA_SOURCES = (
+        ("全部本地库", "全部"),
+        ("Bangumi 本地库", "Bangumi"),
+        ("Ymgal 本地库", "Ymgal"),
+    )
+
     def __init__(self):
         self.games = []
         self.config = ConfigManager()
+        self.repository = GameRepository(GAMES_JSON_PATH)
         self.metadata_manager = MetadataManager()
+        self.metadata_offline = bool(
+            self.config.get("metadata_offline", False)
+        )
+        self.metadata_offline_source = self._normalize_offline_source(
+            self.config.get("metadata_offline_source", "全部")
+        )
+        self.metadata_manager.set_offline_mode(self.metadata_offline)
         self._save_games_debounce_token = 0
 
         # Need to initialize scheduler AFTER self.metadata_manager is ready
@@ -1273,25 +1108,68 @@ class GameManager:
 
         self.load_games()
 
+    @staticmethod
+    def _normalize_offline_source(source):
+        source = str(source or "全部").strip()
+        return source if source in {"全部", "Bangumi", "Ymgal"} else "全部"
+
+    def set_metadata_mode(self, offline, source=None):
+        """Persist and apply the game library's metadata access mode."""
+        self.metadata_offline = bool(offline)
+        if source is not None:
+            self.metadata_offline_source = self._normalize_offline_source(source)
+            self.config.set(
+                "metadata_offline_source",
+                self.metadata_offline_source,
+            )
+        self.metadata_manager.set_offline_mode(self.metadata_offline)
+        self.config.set("metadata_offline", self.metadata_offline)
+
+    def set_metadata_offline_source(self, source):
+        self.metadata_offline_source = self._normalize_offline_source(source)
+        self.config.set(
+            "metadata_offline_source",
+            self.metadata_offline_source,
+        )
+
+    def metadata_source_options(self):
+        if not self.metadata_offline:
+            return self.ONLINE_METADATA_SOURCES
+        return tuple(
+            (label, source)
+            for label, source in self.OFFLINE_METADATA_SOURCES
+            if source == self.metadata_offline_source
+        )
+
+    def effective_metadata_source(self, requested="全部"):
+        if self.metadata_offline:
+            return self.metadata_offline_source
+        requested = str(requested or "全部").strip()
+        return requested or "全部"
+
+    def metadata_mode_status_text(self):
+        if not self.metadata_offline:
+            return "在线数据源：按游戏类型自动选择"
+        if self.metadata_offline_source == "全部":
+            return "离线数据库：Bangumi + Ymgal"
+        return f"离线数据库：{self.metadata_offline_source}"
+
+    def populate_metadata_source_combo(self, combo):
+        """Keep search dialogs consistent with the library-wide mode."""
+        combo.clear()
+        for label, source in self.metadata_source_options():
+            combo.addItem(label, source)
+
     def load_games(self):
         """Load games from the local JSON file."""
-        if os.path.exists(GAMES_JSON_PATH):
-            try:
-                with open(GAMES_JSON_PATH, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    self.games = [Game.from_dict(g) for g in data]
-            except Exception as e:
-                print(f"Error loading games from {GAMES_JSON_PATH}: {e}")
-                self.games = []
-        else:
-            self.games = []
+        self.games = self.repository.load()
+        if self.repository.last_error:
+            print(f"Error loading games from {GAMES_JSON_PATH}: {self.repository.last_error}")
 
     def save_games(self):
         """Save current games list to the local JSON file."""
-        data = [g.to_dict() for g in self.games]
         try:
-            with open(GAMES_JSON_PATH, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=4)
+            self.repository.save(self.games)
         except Exception as e:
             print(f"Error saving games to {GAMES_JSON_PATH}: {e}")
 
@@ -1331,7 +1209,8 @@ class GameManager:
                 exe_path=path,  # exe_path points to the archive
                 working_dir=parent_dir,
                 executable_confirmed=False,
-                is_archive=True
+                is_archive=True,
+                media_kind="visual_novel",
             )
         else:
             # Use parent folder name as title
@@ -1344,7 +1223,12 @@ class GameManager:
                 title = os.path.splitext(filename)[0]
 
             # Explicitly added games are considered confirmed
-            new_game = Game(title=title, exe_path=path, executable_confirmed=True)
+            new_game = Game(
+                title=title,
+                exe_path=path,
+                executable_confirmed=True,
+                media_kind="game",
+            )
 
         self.games.append(new_game)
         self.save_games()
@@ -1405,7 +1289,8 @@ class GameManager:
             working_dir=pending_game.working_dir,
             icon_path=pending_game.icon_path,
             executable_confirmed=False,
-            is_archive=getattr(pending_game, 'is_archive', False)
+            is_archive=getattr(pending_game, 'is_archive', False),
+            media_kind=getattr(pending_game, 'media_kind', 'game'),
         )
 
         # Apply metadata if available
@@ -1415,6 +1300,12 @@ class GameManager:
             new_game.description = meta.get('summary', '')
             new_game.scraped_id = meta.get('scraped_id')
             new_game.source = meta.get('source')
+            if new_game.scraped_id and new_game.source:
+                new_game.source_refs[str(new_game.source).casefold()] = str(new_game.scraped_id)
+            if meta.get("tags"):
+                new_game.tags = list(meta["tags"])
+            if meta.get("characters"):
+                new_game.characters = list(meta["characters"])
             # If cover was downloaded, pending_game.icon_path is already updated.
         else:
             # If no metadata, queue for auto fetch
@@ -1427,10 +1318,21 @@ class GameManager:
 
 
 
-    def create_metadata_worker(self, keyword, exe_filename=None, source="全部"):
+    def create_metadata_worker(
+        self,
+        keyword,
+        exe_filename=None,
+        source="全部",
+        media_kind="visual_novel",
+    ):
         """Create a worker thread for metadata search."""
         worker = MetadataWorker(self.metadata_manager)
-        worker.search(keyword, exe_filename, source)
+        worker.search(
+            keyword,
+            exe_filename,
+            self.effective_metadata_source(source),
+            media_kind=media_kind,
+        )
         return worker
 
     def identify_game(self, directory):
@@ -1508,7 +1410,8 @@ class GameManager:
                 title=folder_name,
                 exe_path=exe_path,
                 working_dir=directory,
-                icon_path=icon_path
+                icon_path=icon_path,
+                media_kind="visual_novel",
             )
         return None
 
@@ -1569,7 +1472,8 @@ class GameManager:
             exe_path=archive_path,  # exe_path points to the archive
             working_dir=parent_dir,
             icon_path=None,
-            is_archive=True
+            is_archive=True,
+            media_kind="visual_novel",
         )
 
 class ScanWorker(QThread):
@@ -1581,6 +1485,11 @@ class ScanWorker(QThread):
         self.folder_path = folder_path
         self.recursive = recursive
         self.game_manager = game_manager
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+        self.requestInterruption()
 
     def run(self):
         # We delegate the actual scanning logic to GameManager to keep logic centralized,
@@ -1601,6 +1510,8 @@ class ScanWorker(QThread):
 
         if self.recursive:
             for root, dirs, files in os.walk(self.folder_path):
+                if self._cancelled or self.isInterruptionRequested():
+                    break
                 self.progress_signal.emit(f"Scanning: {root}")
                 pg = self.game_manager.identify_game(root)
                 if pg:
@@ -1618,6 +1529,8 @@ class ScanWorker(QThread):
                 # Get total count for progress estimation if needed, but ScandirIterator has no len
                 # Just iterate
                 for entry in os.scandir(self.folder_path):
+                    if self._cancelled or self.isInterruptionRequested():
+                        break
                     if entry.is_dir():
                         self.progress_signal.emit(f"Checking: {entry.name}")
                         pg = self.game_manager.identify_game(entry.path)
@@ -1635,6 +1548,82 @@ class ScanWorker(QThread):
                 pass
 
         self.finished_signal.emit(pending_games)
+
+
+class SteamScanWorker(QThread):
+    progress_signal = pyqtSignal(str)
+    finished_signal = pyqtSignal(list)
+    error_signal = pyqtSignal(str)
+
+    def __init__(self, steam_path, parent=None):
+        super().__init__(parent)
+        self.steam_path = steam_path
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+        self.requestInterruption()
+
+    def run(self):
+        try:
+            records = SteamLocalScanner().scan(
+                self.steam_path,
+                cancelled=lambda: self._cancelled or self.isInterruptionRequested(),
+                progress=self.progress_signal.emit,
+            )
+            self.finished_signal.emit([record.to_dict() for record in records])
+        except Exception as error:
+            self.error_signal.emit(str(error))
+
+
+class SteamAccountSyncWorker(QThread):
+    finished_signal = pyqtSignal(list)
+    error_signal = pyqtSignal(str)
+
+    def __init__(self, api_key, steam_id, parent=None):
+        super().__init__(parent)
+        self.api_key = api_key
+        self.steam_id = steam_id
+
+    def run(self):
+        try:
+            games = SteamWebApiClient(self.api_key).get_owned_games(self.steam_id)
+            self.finished_signal.emit([
+                {
+                    "app_id": game.app_id,
+                    "name": game.name or f"Steam Game {game.app_id}",
+                    "install_path": "",
+                    "playtime_minutes": game.playtime_minutes,
+                    "recent_playtime_minutes": game.recent_playtime_minutes,
+                    "icon_hash": game.icon_hash,
+                    "account_sync": True,
+                }
+                for game in games
+            ])
+        except Exception as error:
+            self.error_signal.emit(str(error))
+
+
+class SteamAchievementsWorker(QThread):
+    finished_signal = pyqtSignal(list)
+    error_signal = pyqtSignal(str)
+
+    def __init__(self, api_key, steam_id, app_id, parent=None):
+        super().__init__(parent)
+        self.api_key = api_key
+        self.steam_id = steam_id
+        self.app_id = app_id
+
+    def run(self):
+        try:
+            achievements = SteamWebApiClient(self.api_key).get_player_achievements(
+                self.steam_id,
+                self.app_id,
+            )
+            self.finished_signal.emit(achievements)
+        except Exception as error:
+            self.error_signal.emit(str(error))
+
 
 class ExecutableSelectorDialog(QDialog):
     def __init__(self, directory, parent=None):
@@ -1708,7 +1697,8 @@ class GameSettingsDialog(QDialog):
         self.game_manager = game_manager
         self.setWindowTitle("游戏设置")
         # Increase width slightly to accommodate layout
-        self.setFixedWidth(450)
+        self.resize(640, 560)
+        self.setMinimumWidth(560)
         self.setup_ui()
 
     def setup_ui(self):
@@ -1724,7 +1714,7 @@ class GameSettingsDialog(QDialog):
         title_layout.addWidget(self.input_title)
 
         self.combo_source = QComboBox()
-        self.combo_source.addItems(["全部", "Bangumi", "VNDB", "Ymgal"])
+        self.game_manager.populate_metadata_source_combo(self.combo_source)
         title_layout.addWidget(self.combo_source)
 
         btn_search = QPushButton("搜索元数据")
@@ -1732,6 +1722,13 @@ class GameSettingsDialog(QDialog):
         title_layout.addWidget(btn_search)
 
         info_layout.addRow("名称:", title_layout)
+
+        self.media_kind_combo = QComboBox()
+        self.media_kind_combo.addItem("视觉小说 / Galgame", "visual_novel")
+        self.media_kind_combo.addItem("普通游戏", "game")
+        kind_index = self.media_kind_combo.findData(self.game.media_kind)
+        self.media_kind_combo.setCurrentIndex(max(0, kind_index))
+        info_layout.addRow("游戏类型:", self.media_kind_combo)
 
         path_layout = QHBoxLayout()
         self.input_path = QLineEdit(self.game.exe_path)
@@ -1746,12 +1743,25 @@ class GameSettingsDialog(QDialog):
 
         # --- Group 2: Run Options ---
         run_group = QGroupBox("高级运行选项")
-        run_layout = QVBoxLayout(run_group)
+        run_layout = QFormLayout(run_group)
 
         # Checkboxes
         self.check_admin = QCheckBox("以管理员身份运行")
         self.check_admin.setChecked(self.game.run_as_admin)
-        run_layout.addWidget(self.check_admin)
+        run_layout.addRow(self.check_admin)
+
+        self.input_command_args = QLineEdit(self.game.command_args)
+        self.input_command_args.setPlaceholderText('例如：--profile "User One"')
+        run_layout.addRow("启动参数:", self.input_command_args)
+
+        self.launch_mode_combo = QComboBox()
+        self.launch_mode_combo.addItem("自动（Steam 游戏优先通过 Steam）", "auto")
+        self.launch_mode_combo.addItem("通过 Steam 启动", "steam")
+        self.launch_mode_combo.addItem("直接运行执行文件", "executable")
+        selected_mode = self.launch_mode_combo.findData(self.game.launch_mode)
+        self.launch_mode_combo.setCurrentIndex(max(0, selected_mode))
+        self.launch_mode_combo.setEnabled(bool(self.game.steam_app_id))
+        run_layout.addRow("启动方式:", self.launch_mode_combo)
 
         # Locale Emulator
         le_layout = QHBoxLayout()
@@ -1766,18 +1776,18 @@ class GameSettingsDialog(QDialog):
         le_layout.addWidget(self.check_le)
         le_layout.addWidget(self.input_le_path)
         le_layout.addWidget(btn_browse_le)
-        run_layout.addLayout(le_layout)
+        run_layout.addRow(le_layout)
 
         # Magpie
         self.check_magpie = QCheckBox("使用 Magpie 缩放联动")
         self.check_magpie.setChecked(self.game.use_magpie)
-        run_layout.addWidget(self.check_magpie)
+        run_layout.addRow(self.check_magpie)
 
         # High DPI
         self.check_high_dpi = QCheckBox("启用高 DPI 替代缩放")
         self.check_high_dpi.setChecked(self.game.high_dpi_scaling)
         self.check_high_dpi.setToolTip("尝试修复高分辨率屏幕下的显示问题")
-        run_layout.addWidget(self.check_high_dpi)
+        run_layout.addRow(self.check_high_dpi)
 
         layout.addWidget(run_group)
 
@@ -1814,7 +1824,7 @@ class GameSettingsDialog(QDialog):
         if not keyword:
             return
 
-        source = self.combo_source.currentText()
+        source = self.combo_source.currentData() or self.combo_source.currentText()
         exe_path = self.game.exe_path
 
         # Show simple progress
@@ -1822,7 +1832,12 @@ class GameSettingsDialog(QDialog):
         self.input_title.setEnabled(False)
 
         # Use GameManager's metadata worker creation
-        self.worker = self.game_manager.create_metadata_worker(keyword, exe_path, source)
+        self.worker = self.game_manager.create_metadata_worker(
+            keyword,
+            exe_path,
+            source,
+            media_kind=self.game.media_kind,
+        )
         self.worker.search_finished.connect(self.on_search_finished)
         self.worker.start()
 
@@ -1856,10 +1871,9 @@ class GameSettingsDialog(QDialog):
 
             # Apply metadata
             self.input_title.setText(data.get('title'))
-            self.game.developer = data.get('developer', '')
-            self.game.description = data.get('summary', '')
-            self.game.scraped_id = data.get('scraped_id')
-            self.game.source = data.get('source')
+            metadata_object = data.get('_obj')
+            if metadata_object is not None:
+                apply_metadata_to_record(self.game, metadata_object, overwrite=True)
 
             # Handle Cover
             cover_url = data.get('cover_url')
@@ -1898,14 +1912,23 @@ class GameSettingsDialog(QDialog):
             folder = self.game.working_dir
 
         if folder and os.path.exists(folder):
-            os.startfile(folder)
+            if not ShellGateway.open_folder(folder):
+                QApplication.clipboard().setText(folder)
+                QMessageBox.warning(self, "提示", "Explorer 暂时不可用，路径已复制到剪贴板。")
         else:
             QMessageBox.warning(self, "错误", "目录不存在。")
 
     def save_settings(self):
         self.game.title = self.input_title.text()
-        self.game.exe_path = self.input_path.text()
+        new_executable = self.input_path.text().strip()
+        self.game.exe_path = os.path.normpath(new_executable) if new_executable else ""
+        if self.game.exe_path:
+            self.game.working_dir = os.path.dirname(self.game.exe_path)
+            self.game.executable_confirmed = os.path.isfile(self.game.exe_path)
+        self.game.media_kind = self.media_kind_combo.currentData() or "visual_novel"
         self.game.run_as_admin = self.check_admin.isChecked()
+        self.game.command_args = self.input_command_args.text()
+        self.game.launch_mode = self.launch_mode_combo.currentData() or "auto"
         self.game.use_locale_emulator = self.check_le.isChecked()
         self.game.le_path = self.input_le_path.text()
         self.game.use_magpie = self.check_magpie.isChecked()
@@ -1930,6 +1953,11 @@ class ImageDownloaderWorker(QThread):
         super().__init__()
         self.url = url
         self.save_path = save_path
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+        self.requestInterruption()
 
     def run(self):
         try:
@@ -1937,19 +1965,12 @@ class ImageDownloaderWorker(QThread):
                 self.finished.emit(self.url, "")
                 return
 
-            # Ensure directory exists
-            os.makedirs(os.path.dirname(self.save_path), exist_ok=True)
-
-            # Use urllib for simplicity
-            req = urllib.request.Request(
+            local_path = download_image(
                 self.url,
-                headers={'User-Agent': 'Mozilla/5.0'}
+                self.save_path,
+                cancelled=lambda: self._cancelled or self.isInterruptionRequested(),
             )
-            with urllib.request.urlopen(req) as response:
-                with open(self.save_path, 'wb') as f:
-                    shutil.copyfileobj(response, f)
-
-            self.finished.emit(self.url, self.save_path)
+            self.finished.emit(self.url, local_path)
         except Exception as e:
             print(f"Image download error: {e}")
             self.finished.emit(self.url, "")
@@ -2353,6 +2374,75 @@ class CharacterDetailDialog(QDialog):
             self.image_label.setText("")
 
 
+class SteamSourceDialog(QDialog):
+    """Choose local-client scan or official account synchronization."""
+
+    def __init__(self, config, parent=None):
+        super().__init__(parent)
+        self.config = config
+        self.mode = ""
+        self.setWindowTitle("Steam 导入")
+        self.setMinimumWidth(520)
+        self._setup_ui()
+
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "本机扫描无需密钥，只导入已安装游戏。\n"
+            "账号同步使用 Steam 官方 Web API，可导入拥有的游戏和官方游玩时间。"
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        account_group = QGroupBox("Steam 账号同步（可选）")
+        form = QFormLayout(account_group)
+        self.api_key_input = QLineEdit(self.config.get_secret("steam_api_key"))
+        self.api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_key_input.setPlaceholderText("Steam User Web API Key")
+        self.steam_id_input = QLineEdit(str(self.config.get("steam_id", "") or ""))
+        self.steam_id_input.setPlaceholderText("17 位 SteamID64")
+        form.addRow("API Key:", self.api_key_input)
+        form.addRow("SteamID64:", self.steam_id_input)
+        help_label = QLabel(
+            '<a href="https://steamcommunity.com/dev/apikey">'
+            "申请 Steam User Web API Key</a>（密钥仅加密保存在本机）"
+        )
+        help_label.setOpenExternalLinks(True)
+        form.addRow("", help_label)
+        layout.addWidget(account_group)
+
+        buttons = QHBoxLayout()
+        local_button = QPushButton("扫描本机已安装")
+        local_button.clicked.connect(self._choose_local)
+        account_button = QPushButton("同步账号游戏")
+        account_button.setStyleSheet(
+            "QPushButton { background:#1b2838; color:#c7d5e0; padding:8px 14px; }"
+        )
+        account_button.clicked.connect(self._choose_account)
+        cancel_button = QPushButton("取消")
+        cancel_button.clicked.connect(self.reject)
+        buttons.addWidget(local_button)
+        buttons.addStretch()
+        buttons.addWidget(cancel_button)
+        buttons.addWidget(account_button)
+        layout.addLayout(buttons)
+
+    def _choose_local(self):
+        self.mode = "local"
+        self.accept()
+
+    def _choose_account(self):
+        api_key = self.api_key_input.text().strip()
+        steam_id = self.steam_id_input.text().strip()
+        if not api_key or not steam_id.isdigit():
+            QMessageBox.warning(self, "配置不完整", "请输入 API Key 和数字格式的 SteamID64。")
+            return
+        self.config.set_secret("steam_api_key", api_key)
+        self.config.set("steam_id", steam_id)
+        self.mode = "account"
+        self.accept()
+
+
 class SteamGameImportDialog(QDialog):
     """Steam 游戏导入选择对话框"""
 
@@ -2409,25 +2499,36 @@ class SteamGameImportDialog(QDialog):
         existing_app_ids = {g.steam_app_id for g in self.game_manager.games if g.steam_app_id}
 
         for sg in self.steam_games:
+            install_path = os.path.normpath(sg.get('install_path') or "")
             # 检查是否已存在
             is_existing = (
                 sg['app_id'] in existing_app_ids or
-                os.path.normpath(sg['install_path']) in existing_paths
+                (install_path and install_path in existing_paths)
             )
 
             item = QListWidgetItem()
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Unchecked if is_existing else Qt.CheckState.Checked)
+            should_update = bool(is_existing and sg.get("account_sync"))
+            item.setCheckState(
+                Qt.CheckState.Checked
+                if not is_existing or should_update
+                else Qt.CheckState.Unchecked
+            )
             item.setData(Qt.ItemDataRole.UserRole, sg)
 
             # 显示文本
             display_text = f"{sg['name']}"
             if is_existing:
-                display_text += " (已存在)"
+                display_text += " (将更新)" if should_update else " (已存在)"
                 item.setForeground(Qt.GlobalColor.gray)
 
             item.setText(display_text)
-            item.setToolTip(f"AppID: {sg['app_id']}\n路径: {sg['install_path']}")
+            tooltip = f"AppID: {sg['app_id']}"
+            if install_path:
+                tooltip += f"\n路径: {install_path}"
+            if sg.get("account_sync"):
+                tooltip += f"\n官方游玩时间: {int(sg.get('playtime_minutes') or 0)} 分钟"
+            item.setToolTip(tooltip)
 
             self.list_widget.addItem(item)
 
@@ -2737,8 +2838,9 @@ class GameImportDialog(QDialog):
         search_layout.addWidget(self.edit_title)
 
         self.combo_source = QComboBox()
-        self.combo_source.addItems(["全部", "Bangumi", "VNDB", "Ymgal"])
-        self.combo_source.setFixedWidth(90)
+        self.game_manager.populate_metadata_source_combo(self.combo_source)
+        self.combo_source.setMinimumWidth(110)
+        self.combo_source.setMaximumWidth(150)
         search_layout.addWidget(self.combo_source)
 
         btn_search = QPushButton("搜索")
@@ -2900,7 +3002,7 @@ class GameImportDialog(QDialog):
              pg = current_item.data(Qt.ItemDataRole.UserRole)
         exe_path = pg.exe_path if pg else None
 
-        source = self.combo_source.currentText()
+        source = self.combo_source.currentData() or self.combo_source.currentText()
 
         btn = self.sender()
         if isinstance(btn, QPushButton):
@@ -2910,7 +3012,12 @@ class GameImportDialog(QDialog):
         self.search_progress.show()
 
         # Create worker
-        self.worker = self.game_manager.create_metadata_worker(keyword, exe_path, source)
+        self.worker = self.game_manager.create_metadata_worker(
+            keyword,
+            exe_path,
+            source,
+            media_kind="visual_novel",
+        )
         self.worker.search_finished.connect(lambda results: self.on_search_finished(results, btn))
         self.worker.start()
 
@@ -3127,6 +3234,10 @@ class GameRunnerWorker(QThread):
         self._last_mute_state = False  # False = Unmuted
         self._session_start_time = None  # Track session start datetime
 
+    def stop(self):
+        self.is_running = False
+        self.requestInterruption()
+
     def run(self):
         try:
             exe_path = self.game.exe_path
@@ -3256,38 +3367,46 @@ class GameRunnerWorker(QThread):
     def start_game_process(self, env):
         exe_path = self.game.exe_path
         cwd = self.game.working_dir
+        command = executable_command(exe_path, self.game.command_args) if exe_path else []
+        command_args = command[1:] if command else []
+
+        if self.game.should_launch_via_steam:
+            os.startfile(steam_run_uri(self.game.steam_app_id))
+            return self._wait_for_process_in_dir(cwd, timeout=20.0)
 
         le_path = self.game.le_path
         if self.game.use_locale_emulator and not le_path:
             le_path = self.config.get("le_default_path")
 
         if self.game.use_locale_emulator and le_path and os.path.exists(le_path):
-            cmd = [le_path, exe_path]
+            cmd = [le_path, exe_path, *command_args]
             return subprocess.Popen(cmd, cwd=cwd, shell=False, env=env)
 
         elif self.game.run_as_admin:
-            ps_exe_path = f"'{exe_path}'"
-            ps_cwd = f"'{cwd}'"
-
-            ps_cmd = [
-                "powershell",
-                "-Command",
-                "Start-Process",
-                "-FilePath", ps_exe_path,
-                "-WorkingDirectory", ps_cwd,
-                "-Verb", "RunAs"
-            ]
-
-            subprocess.Popen(ps_cmd, env=env)
-
-            # Try to find the process we just launched by name
-            time.sleep(2)
-            exe_name = os.path.basename(exe_path)
-            found = self.find_process_by_name(exe_name)
-            return found # Might be None
+            parameters = subprocess.list2cmdline(command_args) if command_args else None
+            result = ctypes.windll.shell32.ShellExecuteW(
+                None,
+                "runas",
+                exe_path,
+                parameters,
+                cwd,
+                1,
+            )
+            if result <= 32:
+                return None
+            return self._wait_for_process_in_dir(cwd, timeout=12.0)
 
         else:
-            return subprocess.Popen([exe_path], cwd=cwd, shell=False, env=env)
+            return subprocess.Popen(command, cwd=cwd, shell=False, env=env)
+
+    def _wait_for_process_in_dir(self, directory, timeout=15.0):
+        started_at = time.time()
+        while self.is_running and time.time() - started_at < timeout:
+            process = self.find_new_process_in_dir(directory, started_at)
+            if process:
+                return process
+            time.sleep(0.5)
+        return None
 
     def find_process_by_name(self, name):
         for proc in psutil.process_iter(['name', 'exe', 'cwd']):
@@ -3305,9 +3424,13 @@ class GameRunnerWorker(QThread):
             try:
                 if proc.create_time() >= after_time - 5: # Allow slight drift
                     proc_exe = proc.exe()
-                    if proc_exe and os.path.commonpath([directory, proc_exe]) == directory:
+                    if (
+                        proc_exe
+                        and os.path.normcase(os.path.commonpath([directory, proc_exe]))
+                        == os.path.normcase(os.path.normpath(directory))
+                    ):
                          return proc
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ValueError):
                 pass
         return None
 
@@ -3493,8 +3616,21 @@ class GameDetailsPage(QWidget):
         self.setup_ui()
 
     def setup_ui(self):
-        self.layout = QVBoxLayout(self)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        self.details_scroll = QScrollArea()
+        self.details_scroll.setWidgetResizable(True)
+        self.details_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.details_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }"
+        )
+        details_content = QWidget()
+        details_content.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.layout = QVBoxLayout(details_content)
         self.layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.details_scroll.setWidget(details_content)
+        root_layout.addWidget(self.details_scroll)
 
         # Header (Back Button + Steam Button)
         top_bar = QHBoxLayout()
@@ -3540,7 +3676,13 @@ class GameDetailsPage(QWidget):
 
         # Left: Cover
         self.cover_label = QLabel()
-        self.cover_label.setFixedSize(300, 450)
+        self.cover_label.setMinimumSize(200, 300)
+        self.cover_label.setMaximumSize(300, 450)
+        self.cover_label.resize(300, 450)
+        self.cover_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Preferred,
+        )
         self.cover_label.setStyleSheet("""
             QLabel {
                 background-color: #f0f0f0;
@@ -3775,6 +3917,17 @@ class GameDetailsPage(QWidget):
         # Initially hide the characters section
         self.characters_section.setVisible(False)
 
+        self.achievements_section = QGroupBox("🏆 Steam 成就")
+        achievements_layout = QVBoxLayout(self.achievements_section)
+        self.achievements_summary = QLabel("")
+        self.achievements_list = QListWidget()
+        self.achievements_list.setMinimumHeight(120)
+        self.achievements_list.setMaximumHeight(240)
+        achievements_layout.addWidget(self.achievements_summary)
+        achievements_layout.addWidget(self.achievements_list)
+        self.layout.addWidget(self.achievements_section)
+        self.achievements_section.setVisible(False)
+
         self.layout.addStretch()
 
     def set_game(self, game):
@@ -3864,8 +4017,8 @@ class GameDetailsPage(QWidget):
         self._load_steam_header_background()
 
         # Populate characters section
-        print(f"[DEBUG] Game '{game.title}' has {len(game.characters)} characters: {game.characters}")
         self._populate_characters(game.characters)
+        self._populate_achievements(game.achievements)
 
     def _populate_tags(self, tags):
         """Populate the tags display with clickable tag badges."""
@@ -3985,6 +4138,9 @@ class GameDetailsPage(QWidget):
             refresh_action = menu.addAction("🖼️ 刷新背景图")
             refresh_action.triggered.connect(lambda: self._download_steam_header(self.game.steam_app_id))
 
+            achievements_action = menu.addAction("🏆 同步 Steam 成就")
+            achievements_action.triggered.connect(self._sync_steam_achievements)
+
             # 通过 Steam 启动
             launch_action = menu.addAction("🚀 通过 Steam 启动")
             launch_action.triggered.connect(lambda: SteamHelper.launch_steam_game(self.game.steam_app_id))
@@ -3995,19 +4151,84 @@ class GameDetailsPage(QWidget):
 
         menu.exec(self.btn_steam.mapToGlobal(self.btn_steam.rect().bottomLeft()))
 
+    def _sync_steam_achievements(self):
+        api_key = self.game_manager.config.get_secret("steam_api_key")
+        steam_id = str(self.game_manager.config.get("steam_id", "") or "")
+        if not api_key or not steam_id:
+            QMessageBox.warning(self, "缺少配置", "请先在“Steam 导入”中配置 API Key 和 SteamID64。")
+            return
+        self._achievement_worker = SteamAchievementsWorker(
+            api_key,
+            steam_id,
+            self.game.steam_app_id,
+            self,
+        )
+        self._achievement_worker.finished_signal.connect(self._on_steam_achievements)
+        self._achievement_worker.error_signal.connect(
+            lambda message: QMessageBox.warning(self, "同步失败", message)
+        )
+        self._achievement_worker.start()
+
+    def _on_steam_achievements(self, achievements):
+        if not self.game:
+            return
+        self.game.achievements = list(achievements or [])
+        self.game.steam_last_synced = (
+            datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        )
+        self.game_manager.save_games()
+        self._populate_achievements(self.game.achievements)
+        unlocked = sum(1 for item in achievements if item.get("achieved"))
+        QMessageBox.information(
+            self,
+            "成就同步完成",
+            f"已解锁 {unlocked}/{len(achievements)} 项成就。",
+        )
+
     def _search_steam_app_id(self):
         """搜索 Steam AppID"""
         if not self.game:
             return
+        self._steam_search_worker = self.game_manager.create_metadata_worker(
+            self.game.title,
+            self.game.exe_path,
+            "Steam",
+            media_kind="game",
+        )
+        self._steam_search_worker.search_finished.connect(self._on_steam_app_results)
+        self._steam_search_worker.start()
 
-        app_id = SteamHelper.search_steam_app_id(self.game.title)
-        if app_id:
-            self.game.steam_app_id = str(app_id)
-            self.game_manager.save_games()
-            self._download_steam_header(app_id)
-            QMessageBox.information(self, "成功", f"找到 Steam AppID: {app_id}\n正在下载背景图...")
-        else:
-            QMessageBox.warning(self, "未找到", f"未能在 Steam 上找到 '{self.game.title}'")
+    def _on_steam_app_results(self, results):
+        if not results:
+            message = self.game_manager.metadata_manager.source_status.get(
+                "Steam",
+                f"未能在 Steam 上找到“{self.game.title}”",
+            )
+            QMessageBox.warning(self, "未找到", message)
+            return
+        choices = [{
+            "title": item.title,
+            "year": "",
+            "developer": "",
+            "score": item.match_score or item.score,
+            "cover_url": "",
+            "summary": f"Steam AppID: {item.source_id}",
+            "source": "Steam",
+            "scraped_id": item.source_id,
+            "_obj": item,
+        } for item in results]
+        dialog = GameSearchResultsDialog(choices, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.selected_item:
+            return
+        selected = dialog.selected_item
+        app_id = str(selected.get("scraped_id") or "")
+        if not app_id.isdigit():
+            return
+        self.game.steam_app_id = app_id
+        self.game.source_refs["steam"] = app_id
+        self.game.media_kind = "game"
+        self.game_manager.save_games()
+        self._download_steam_header(app_id)
 
     def _manual_steam_app_id(self):
         """手动输入 Steam AppID"""
@@ -4023,7 +4244,12 @@ class GameDetailsPage(QWidget):
 
         if ok and app_id.strip():
             app_id = app_id.strip()
+            if not app_id.isdigit():
+                QMessageBox.warning(self, "格式错误", "Steam AppID 必须为数字。")
+                return
             self.game.steam_app_id = app_id
+            self.game.source_refs["steam"] = app_id
+            self.game.media_kind = "game"
             self.game_manager.save_games()
             self._download_steam_header(app_id)
 
@@ -4069,8 +4295,6 @@ class GameDetailsPage(QWidget):
 
     def _populate_characters(self, characters):
         """Populate the characters scroll area with character cards."""
-        print(f"[DEBUG] _populate_characters called with {len(characters) if characters else 0} characters")
-
         # Clear existing character cards
         while self.characters_layout.count():
             item = self.characters_layout.takeAt(0)
@@ -4079,24 +4303,20 @@ class GameDetailsPage(QWidget):
 
         # Check if there are characters to display
         if not characters:
-            print("[DEBUG] No characters to display, hiding section")
             self.characters_section.setVisible(False)
             return
 
         # Show the section
-        print(f"[DEBUG] Showing characters section with {len(characters)} characters")
         self.characters_section.setVisible(True)
 
         # Add character cards
         for i, char_data in enumerate(characters):
-            print(f"[DEBUG] Processing character {i}: {char_data}")
             # Handle both dict and object types
             if hasattr(char_data, 'to_dict'):
                 char_dict = char_data.to_dict()
             elif isinstance(char_data, dict):
                 char_dict = char_data
             else:
-                print(f"[DEBUG] Skipping character {i}: unknown type {type(char_data)}")
                 continue
 
             card = CharacterCard(char_dict)
@@ -4105,6 +4325,24 @@ class GameDetailsPage(QWidget):
 
         # Add stretch at the end
         self.characters_layout.addStretch()
+
+    def _populate_achievements(self, achievements):
+        rows = list(achievements or [])
+        self.achievements_list.clear()
+        if not rows:
+            self.achievements_section.setVisible(False)
+            return
+        unlocked = sum(1 for item in rows if item.get("achieved"))
+        self.achievements_summary.setText(f"已解锁 {unlocked}/{len(rows)}")
+        for achievement in rows:
+            marker = "✓" if achievement.get("achieved") else "○"
+            name = achievement.get("name") or achievement.get("api_name") or "未命名成就"
+            item = QListWidgetItem(f"{marker} {name}")
+            item.setToolTip(str(achievement.get("description") or ""))
+            if not achievement.get("achieved"):
+                item.setForeground(Qt.GlobalColor.gray)
+            self.achievements_list.addItem(item)
+        self.achievements_section.setVisible(True)
 
     def _on_character_double_clicked(self, character_data):
         """Show character detail dialog when a character card is double-clicked."""
@@ -4145,7 +4383,11 @@ class GameDetailsPage(QWidget):
 
         hours = int(self.game.play_time // 3600)
         minutes = int((self.game.play_time % 3600) // 60)
-        self.time_label.setText(f"游玩时长: {hours} 小时 {minutes} 分钟")
+        time_text = f"本地 {hours}h {minutes}m"
+        if self.game.steam_playtime_minutes:
+            steam_hours, steam_minutes = divmod(self.game.steam_playtime_minutes, 60)
+            time_text += f" · Steam {steam_hours}h {steam_minutes}m"
+        self.time_label.setText(time_text)
 
         last = self.game.last_played if self.game.last_played else "从未"
         self.last_played_label.setText(f"最后运行: {last}")
@@ -4163,7 +4405,7 @@ class GameDetailsPage(QWidget):
             return
 
         # Check Executable Confirmation
-        if not self.game.executable_confirmed:
+        if not self.game.should_launch_via_steam and not self.game.executable_confirmed:
             # Check files in directory
             try:
                 files = os.listdir(self.game.working_dir)
@@ -4452,7 +4694,9 @@ class GamePropertiesPanel(QWidget):
         super().__init__(parent)
         self.game_manager = game_manager
         self.current_game = None
-        self.setFixedWidth(300)
+        self.setMinimumWidth(260)
+        self.setMaximumWidth(440)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         self.setObjectName("PropertiesPanel")
         self.setStyleSheet("""
             #PropertiesPanel {
@@ -4552,6 +4796,11 @@ class GamePropertiesPanel(QWidget):
         self.edit_desc.textChanged.connect(self.save_changes) # Direct connect to save_changes
         layout.addWidget(self.edit_desc)
 
+        self.check_lock_metadata = QCheckBox("保护手工字段，自动更新时不覆盖")
+        self.check_lock_metadata.setToolTip("保护标题、开发商和简介；再次取消可恢复自动更新。")
+        self.check_lock_metadata.toggled.connect(self._toggle_metadata_lock)
+        layout.addWidget(self.check_lock_metadata)
+
         # Tools / Actions
         layout.addSpacing(10)
         grp_actions = QGroupBox("操作")
@@ -4581,8 +4830,18 @@ class GamePropertiesPanel(QWidget):
             self.edit_desc.blockSignals(True) # Prevent textChanged during programmatic set
             self.edit_desc.setText(game.description)
             self.edit_desc.blockSignals(False)
+            self.check_lock_metadata.blockSignals(True)
+            self.check_lock_metadata.setChecked(
+                bool({"title", "developer", "description"} & game.metadata_locked_fields)
+            )
+            self.check_lock_metadata.blockSignals(False)
             # Update source label with friendly name and styling
             self._update_source_label(game.source)
+            refs = ", ".join(
+                f"{name}: {source_id}"
+                for name, source_id in sorted(game.source_refs.items())
+            )
+            self.lbl_source.setToolTip(refs or "本地记录")
         else:
             self.setEnabled(False)
             self.edit_title.clear()
@@ -4591,6 +4850,9 @@ class GamePropertiesPanel(QWidget):
             self.edit_desc.blockSignals(True)
             self.edit_desc.clear()
             self.edit_desc.blockSignals(False)
+            self.check_lock_metadata.blockSignals(True)
+            self.check_lock_metadata.setChecked(False)
+            self.check_lock_metadata.blockSignals(False)
             self.lbl_source.setText("本地")
             self._update_source_label("local")
 
@@ -4627,13 +4889,16 @@ class GamePropertiesPanel(QWidget):
             return
 
         changed = False
+        changed_fields = set()
         if self.edit_title.text() != self.current_game.title:
             self.current_game.title = self.edit_title.text()
             changed = True
+            changed_fields.add("title")
 
         if self.edit_dev.text() != self.current_game.developer:
             self.current_game.developer = self.edit_dev.text()
             changed = True
+            changed_fields.add("developer")
 
         if self.edit_cmd.text() != self.current_game.command_args:
             self.current_game.command_args = self.edit_cmd.text()
@@ -4642,13 +4907,28 @@ class GamePropertiesPanel(QWidget):
         if self.edit_desc.toPlainText() != self.current_game.description:
             self.current_game.description = self.edit_desc.toPlainText()
             changed = True
+            changed_fields.add("description")
 
         if changed:
+            self.current_game.metadata_locked_fields.update(changed_fields)
+            for field in changed_fields:
+                self.current_game.field_sources[field] = "user"
             self.game_manager.save_games_debounced(600)
+
+    def _toggle_metadata_lock(self, checked):
+        if not self.current_game:
+            return
+        protected = {"title", "developer", "description"}
+        if checked:
+            self.current_game.metadata_locked_fields.update(protected)
+        else:
+            self.current_game.metadata_locked_fields.difference_update(protected)
+        self.game_manager.save_games_debounced(300)
 
     def open_folder(self):
         if self.current_game and os.path.exists(self.current_game.working_dir):
-            os.startfile(self.current_game.working_dir)
+            if not ShellGateway.open_folder(self.current_game.working_dir):
+                QApplication.clipboard().setText(self.current_game.working_dir)
 
     def rescan_metadata(self):
         if self.current_game:
@@ -4688,8 +4968,9 @@ class GamePropertiesPanel(QWidget):
         search_layout.addWidget(self.search_input)
 
         self.source_combo = QComboBox()
-        self.source_combo.addItems(["全部", "Bangumi", "VNDB", "Ymgal"])
-        self.source_combo.setFixedWidth(100)
+        self.game_manager.populate_metadata_source_combo(self.source_combo)
+        self.source_combo.setMinimumWidth(110)
+        self.source_combo.setMaximumWidth(160)
         self.source_combo.setStyleSheet("""
             QComboBox {
                 padding: 6px 10px;
@@ -4784,13 +5065,16 @@ class GamePropertiesPanel(QWidget):
         if not keyword:
             return
 
-        source = self.source_combo.currentText()
+        source = self.source_combo.currentData() or self.source_combo.currentText()
         self.search_progress.show()
         self.results_list.clear()
 
         # Create worker
         self._search_worker = self.game_manager.create_metadata_worker(
-            keyword, self.current_game.exe_path, source
+            keyword,
+            self.current_game.exe_path,
+            source,
+            media_kind=self.current_game.media_kind,
         )
         self._search_worker.search_finished.connect(
             lambda results: self._on_source_search_finished(results, dialog)
@@ -4837,7 +5121,6 @@ class GamePropertiesPanel(QWidget):
 
         # Fetch details to get characters
         if meta.source and meta.source_id:
-            print(f"[DEBUG] Fetching details for {meta.source}:{meta.source_id}")
             self.search_progress.show()
             self._details_worker = MetadataWorker(self.game_manager.metadata_manager)
             self._details_worker.details_finished.connect(self._on_details_for_apply)
@@ -4853,7 +5136,6 @@ class GamePropertiesPanel(QWidget):
         self.search_progress.hide()
 
         if detailed_meta:
-            print(f"[DEBUG] Got detailed meta with {len(detailed_meta.characters) if detailed_meta.characters else 0} characters")
             self._apply_metadata_to_game(detailed_meta)
         else:
             # Fall back to search result
@@ -4865,29 +5147,7 @@ class GamePropertiesPanel(QWidget):
 
     def _apply_metadata_to_game(self, meta):
         """Apply metadata to current game."""
-        # Update game with new metadata
-        self.current_game.title = meta.title
-        self.current_game.developer = meta.developer or self.current_game.developer
-        self.current_game.description = meta.summary or self.current_game.description
-        self.current_game.scraped_id = meta.source_id
-        self.current_game.source = meta.source
-
-        # 如果新元数据有标签，则覆盖；如果没有，则清空
-        if hasattr(meta, 'tags') and meta.tags:
-            print(f"[DEBUG] Applying {len(meta.tags)} tags: {meta.tags}")
-            self.current_game.tags = meta.tags
-        else:
-            self.current_game.tags = []
-
-        # 如果新元数据有角色，则覆盖；如果没有，则清空
-        if hasattr(meta, 'characters') and meta.characters:
-            print(f"[DEBUG] Applying {len(meta.characters)} characters")
-            self.current_game.characters = [
-                c.to_dict() if hasattr(c, 'to_dict') else c for c in meta.characters
-            ]
-        else:
-            print("[DEBUG] No characters in new metadata, clearing existing characters.")
-            self.current_game.characters = [] # 修正：显式清空旧的角色数据
+        apply_metadata_to_record(self.current_game, meta, overwrite=True)
 
         # Download cover if available
         if meta.cover_url:
@@ -5295,7 +5555,8 @@ class GameCard(QFrame):
 
     def open_folder(self):
         if self.game.working_dir and os.path.exists(self.game.working_dir):
-            os.startfile(self.game.working_dir)
+            if not ShellGateway.open_folder(self.game.working_dir):
+                QApplication.clipboard().setText(self.game.working_dir)
 
     def launch_game(self):
         # Directly launch the game without any checks
@@ -5366,6 +5627,7 @@ class GameLibraryWidget(QWidget):
         # Connect auto scheduler updates
         if self.game_manager.auto_scheduler:
             self.game_manager.auto_scheduler.game_updated.connect(self.on_game_updated)
+            self.game_manager.auto_scheduler.status_changed.connect(self._show_task_status)
 
         # Setup UI (moved from showEvent to avoid re-initialization)
         self._setup_main_ui()
@@ -5412,6 +5674,61 @@ class GameLibraryWidget(QWidget):
                 current_widget.update()
                 current_widget.repaint()
 
+    def can_close(self):
+        runner = getattr(self.details_page, "runner_thread", None)
+        if runner and runner.isRunning():
+            answer = QMessageBox.question(
+                self,
+                "游戏仍在运行",
+                "关闭游戏库会停止本次游玩时长跟踪，但不会强制结束游戏。是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+            runner.stop()
+            if runner.isRunning():
+                return False
+        self._shutdown_background_tasks()
+        return not any(
+            getattr(self, name, None) is not None
+            and getattr(self, name).isRunning()
+            for name in ("scan_thread", "steam_scan_thread", "account_sync_thread")
+        ) and not any(
+            worker.isRunning()
+            for worker in list(getattr(self, "_steam_downloaders", []))
+            if worker is not None
+        )
+
+    def _shutdown_background_tasks(self):
+        scheduler = getattr(self.game_manager, "auto_scheduler", None)
+        if scheduler:
+            scheduler.stop()
+        for name in ("scan_thread", "steam_scan_thread"):
+            worker = getattr(self, name, None)
+            if worker and worker.isRunning():
+                cancel = getattr(worker, "cancel", None)
+                if callable(cancel):
+                    cancel()
+                worker.requestInterruption()
+                worker.quit()
+        account_worker = getattr(self, "account_sync_thread", None)
+        if account_worker and account_worker.isRunning():
+            account_worker.requestInterruption()
+            account_worker.quit()
+        for worker in list(getattr(self, "_steam_downloaders", [])):
+            if worker.isRunning():
+                worker.cancel()
+                worker.requestInterruption()
+                worker.quit()
+        self._steam_download_queue = []
+
+    def closeEvent(self, event):
+        if self.can_close():
+            event.accept()
+        else:
+            event.ignore()
+
     def keyPressEvent(self, event):
         # Handle shortcuts when Library Page is active
         if self.stacked_widget.currentWidget() == self.library_page:
@@ -5421,6 +5738,23 @@ class GameLibraryWidget(QWidget):
                 self.select_all_games()
 
         super().keyPressEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        splitter = getattr(self, "library_splitter", None)
+        if splitter is None:
+            return
+        compact = self.width() < 900
+        was_compact = getattr(self, "_compact_library_layout", False)
+        if compact and not was_compact:
+            self._wide_splitter_sizes = splitter.sizes()
+            center_width = max(320, self.width() - 170)
+            splitter.setSizes([160, center_width, 0])
+            self._compact_library_layout = True
+        elif not compact and was_compact and self.width() >= 1000:
+            saved = getattr(self, "_wide_splitter_sizes", [180, 760, 300])
+            splitter.setSizes(saved)
+            self._compact_library_layout = False
 
     def on_game_updated(self, game_id):
         # Refresh logic
@@ -5437,10 +5771,13 @@ class GameLibraryWidget(QWidget):
         master_layout = QHBoxLayout(self.library_page)
         master_layout.setContentsMargins(0,0,0,0)
         master_layout.setSpacing(0)
+        self.library_splitter = QSplitter(Qt.Orientation.Horizontal, self.library_page)
+        self.library_splitter.setChildrenCollapsible(True)
 
         # Left Side: Category Navigation + Buttons
         left_sidebar = QWidget()
-        left_sidebar.setFixedWidth(180)
+        left_sidebar.setMinimumWidth(150)
+        left_sidebar.setMaximumWidth(260)
         left_sidebar.setStyleSheet("""
             QWidget {
                 background-color: #f5f5f5;
@@ -5469,7 +5806,7 @@ class GameLibraryWidget(QWidget):
         sidebar_layout.addWidget(self.btn_import_games)
 
         # Steam 扫描按钮
-        self.btn_steam_scan = QPushButton("🎮 Steam 扫描")
+        self.btn_steam_scan = QPushButton("🎮 Steam 导入")
         self.btn_steam_scan.setStyleSheet("""
             QPushButton { background-color: #1b2838; color: #c7d5e0; border-radius: 4px; padding: 8px; font-weight: bold; }
             QPushButton:hover { background-color: #2a475e; }
@@ -5553,12 +5890,83 @@ class GameLibraryWidget(QWidget):
         self.btn_batch_update.clicked.connect(self.on_batch_update_clicked)
         sidebar_layout.addWidget(self.btn_batch_update)
 
-        master_layout.addWidget(left_sidebar)
+        self.task_status_label = QLabel("")
+        self.task_status_label.setWordWrap(True)
+        self.task_status_label.setStyleSheet(
+            "color:#666; font-size:11px; background:transparent; border:none;"
+        )
+        sidebar_layout.addWidget(self.task_status_label)
+
+        self.library_splitter.addWidget(left_sidebar)
 
         # Center: Game Grid
         center_container = QWidget()
+        center_container.setMinimumWidth(320)
         center_layout = QVBoxLayout(center_container)
         center_layout.setContentsMargins(10, 10, 10, 10)
+        center_layout.setSpacing(8)
+
+        # Metadata access mode. Keep the controls on one compact row and the
+        # explanatory status on its own row so narrow windows remain readable.
+        self.metadata_mode_bar = QFrame()
+        self.metadata_mode_bar.setObjectName("metadataModeBar")
+        self.metadata_mode_bar.setStyleSheet("""
+            QFrame#metadataModeBar {
+                background-color: #f7f9fc;
+                border: 1px solid #d8dee9;
+                border-radius: 6px;
+            }
+        """)
+        metadata_bar_layout = QVBoxLayout(self.metadata_mode_bar)
+        metadata_bar_layout.setContentsMargins(8, 6, 8, 6)
+        metadata_bar_layout.setSpacing(4)
+
+        metadata_controls = QHBoxLayout()
+        metadata_controls.setSpacing(8)
+        metadata_title = QLabel("元数据")
+        metadata_title.setStyleSheet(
+            "font-weight:600; color:#344054; background:transparent;"
+            "border:none;"
+        )
+        metadata_controls.addWidget(metadata_title)
+
+        self.btn_metadata_mode = QPushButton()
+        self.btn_metadata_mode.setCheckable(True)
+        self.btn_metadata_mode.setMinimumWidth(92)
+        self.btn_metadata_mode.setChecked(
+            bool(self.game_manager.metadata_offline)
+        )
+        metadata_controls.addWidget(self.btn_metadata_mode)
+
+        self.combo_offline_source = QComboBox()
+        self.combo_offline_source.setMinimumWidth(125)
+        self.combo_offline_source.setMaximumWidth(170)
+        for label, source in self.game_manager.OFFLINE_METADATA_SOURCES:
+            self.combo_offline_source.addItem(label, source)
+        source_index = self.combo_offline_source.findData(
+            self.game_manager.metadata_offline_source
+        )
+        self.combo_offline_source.setCurrentIndex(max(0, source_index))
+        metadata_controls.addWidget(self.combo_offline_source)
+        metadata_controls.addStretch()
+        metadata_bar_layout.addLayout(metadata_controls)
+
+        self.metadata_mode_status_label = QLabel()
+        self.metadata_mode_status_label.setWordWrap(True)
+        self.metadata_mode_status_label.setStyleSheet(
+            "color:#667085; font-size:11px; background:transparent;"
+            "border:none;"
+        )
+        metadata_bar_layout.addWidget(self.metadata_mode_status_label)
+        center_layout.addWidget(self.metadata_mode_bar)
+
+        self.btn_metadata_mode.toggled.connect(
+            self._on_metadata_mode_toggled
+        )
+        self.combo_offline_source.currentIndexChanged.connect(
+            self._on_offline_source_changed
+        )
+        self._refresh_metadata_mode_ui()
 
         # Game List Area
         self.scroll_area = QScrollArea()
@@ -5576,16 +5984,69 @@ class GameLibraryWidget(QWidget):
         self.scroll_area.setWidget(self.scroll_content)
         center_layout.addWidget(self.scroll_area)
 
-        master_layout.addWidget(center_container, stretch=1)
+        self.library_splitter.addWidget(center_container)
 
         # Right Side: Properties Panel
         self.properties_panel = GamePropertiesPanel(self.game_manager)
         # Hide initially? Or just disabled. It's disabled by default.
-        master_layout.addWidget(self.properties_panel, stretch=0)
+        self.library_splitter.addWidget(self.properties_panel)
+        self.library_splitter.setStretchFactor(0, 0)
+        self.library_splitter.setStretchFactor(1, 1)
+        self.library_splitter.setStretchFactor(2, 0)
+        self.library_splitter.setSizes([180, 760, 300])
+        master_layout.addWidget(self.library_splitter)
 
         # Initial populate
         self.refresh_category_list()
         self.refresh_game_list()
+
+    def _show_task_status(self, message):
+        self.task_status_label.setText(str(message or ""))
+
+    def _refresh_metadata_mode_ui(self):
+        offline = bool(self.game_manager.metadata_offline)
+        self.btn_metadata_mode.blockSignals(True)
+        self.btn_metadata_mode.setChecked(offline)
+        self.btn_metadata_mode.blockSignals(False)
+        self.btn_metadata_mode.setText("📴 离线" if offline else "🌐 在线")
+        self.btn_metadata_mode.setToolTip(
+            "离线模式只读取 data/banguimi 与 data/YMGAL，不访问网络"
+            if offline
+            else "在线模式按游戏类型查询可用网络数据源和本地缓存"
+        )
+        background = "#475467" if offline else "#1570ef"
+        hover_background = "#344054" if offline else "#175cd3"
+        self.btn_metadata_mode.setStyleSheet(f"""
+            QPushButton {{
+                padding: 5px 10px;
+                border-radius: 4px;
+                background: {background};
+                color: white;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background: {hover_background};
+            }}
+        """)
+        self.combo_offline_source.setEnabled(offline)
+        self.combo_offline_source.setToolTip(
+            "选择要查询的本地离线数据库"
+            if offline
+            else "切换到离线模式后可选择本地数据库"
+        )
+        self.metadata_mode_status_label.setText(
+            self.game_manager.metadata_mode_status_text()
+        )
+
+    def _on_metadata_mode_toggled(self, offline):
+        source = self.combo_offline_source.currentData() or "全部"
+        self.game_manager.set_metadata_mode(offline, source)
+        self._refresh_metadata_mode_ui()
+
+    def _on_offline_source_changed(self, _index):
+        source = self.combo_offline_source.currentData() or "全部"
+        self.game_manager.set_metadata_offline_source(source)
+        self._refresh_metadata_mode_ui()
 
     def refresh_category_list(self):
         """Refresh the category navigation list."""
@@ -5991,11 +6452,10 @@ class GameLibraryWidget(QWidget):
         self.scan_thread = ScanWorker(folder_path, recursive, self.game_manager)
         self.scan_thread.progress_signal.connect(self.update_scan_progress)
         self.scan_thread.finished_signal.connect(self.on_scan_finished)
+        self.progress_dialog.canceled.connect(self.scan_thread.cancel)
         self.scan_thread.start()
 
     def update_scan_progress(self, message):
-        if self.progress_dialog.wasCanceled():
-            pass
         self.progress_dialog.setLabelText(message)
 
     def on_scan_finished(self, found_games):
@@ -6018,7 +6478,17 @@ class GameLibraryWidget(QWidget):
                 QMessageBox.information(self, "导入完成", f"成功导入 {count} 个新游戏。")
 
     def on_steam_scan_clicked(self):
-        """扫描 Steam 游戏库"""
+        """Open the two supported Steam import modes."""
+        source_dialog = SteamSourceDialog(self.game_manager.config, self)
+        if source_dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if source_dialog.mode == "account":
+            self._start_steam_account_sync()
+        else:
+            self._start_steam_local_scan()
+
+    def _start_steam_local_scan(self):
+        self._steam_import_mode = "local"
         steam_path = SteamHelper.find_steam_path()
         if not steam_path:
             QMessageBox.warning(
@@ -6034,12 +6504,50 @@ class GameLibraryWidget(QWidget):
         self.progress_dialog.setMinimumDuration(0)
         self.progress_dialog.show()
 
-        # 扫描 Steam 游戏
-        steam_games = SteamHelper.scan_steam_games(steam_path)
-        self.progress_dialog.close()
+        self.steam_scan_thread = SteamScanWorker(steam_path, self)
+        self.steam_scan_thread.progress_signal.connect(self.progress_dialog.setLabelText)
+        self.steam_scan_thread.finished_signal.connect(self._on_steam_scan_finished)
+        self.steam_scan_thread.error_signal.connect(self._on_steam_scan_error)
+        self.progress_dialog.canceled.connect(self.steam_scan_thread.cancel)
+        self.steam_scan_thread.start()
 
+    def _start_steam_account_sync(self):
+        self._steam_import_mode = "account"
+        api_key = self.game_manager.config.get_secret("steam_api_key")
+        steam_id = str(self.game_manager.config.get("steam_id", "") or "")
+        self.progress_dialog = QProgressDialog(
+            "正在通过 Steam 官方 Web API 同步账号游戏...",
+            "取消",
+            0,
+            0,
+            self,
+        )
+        self.progress_dialog.setWindowTitle("Steam 账号同步")
+        self.progress_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self.progress_dialog.setMinimumDuration(0)
+        self.account_sync_thread = SteamAccountSyncWorker(api_key, steam_id, self)
+        self.account_sync_thread.finished_signal.connect(self._on_steam_scan_finished)
+        self.account_sync_thread.error_signal.connect(self._on_steam_scan_error)
+        self.progress_dialog.canceled.connect(self.account_sync_thread.requestInterruption)
+        self.progress_dialog.show()
+        self.account_sync_thread.start()
+
+    def _on_steam_scan_error(self, message):
+        self.progress_dialog.close()
+        QMessageBox.warning(self, "Steam 扫描失败", message)
+
+    def _on_steam_scan_finished(self, steam_games):
+        self.progress_dialog.close()
+        if self.progress_dialog.wasCanceled():
+            return
         if not steam_games:
-            QMessageBox.information(self, "扫描结果", "未发现已安装的 Steam 游戏。")
+            message = (
+                "Steam 没有返回可见的账号游戏。请确认 SteamID64 正确，"
+                "并将“游戏详情”设为公开。"
+                if getattr(self, "_steam_import_mode", "local") == "account"
+                else "未发现已安装的 Steam 游戏。"
+            )
+            QMessageBox.information(self, "Steam 导入", message)
             return
 
         # 显示选择对话框
@@ -6047,76 +6555,92 @@ class GameLibraryWidget(QWidget):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             selected = dialog.get_selected_games()
             count = 0
+            updated_count = 0
             for sg in selected:
-                # 检查是否已存在
-                existing = any(
-                    g.steam_app_id == sg['app_id'] or
-                    (g.working_dir and os.path.normpath(g.working_dir) == os.path.normpath(sg['install_path']))
-                    for g in self.game_manager.games
+                existing = next(
+                    (
+                        game for game in self.game_manager.games
+                        if game.steam_app_id == sg["app_id"]
+                        or (
+                            game.working_dir
+                            and sg.get("install_path")
+                            and os.path.normpath(game.working_dir)
+                            == os.path.normpath(sg["install_path"])
+                        )
+                    ),
+                    None,
                 )
                 if existing:
+                    if sg.get("account_sync"):
+                        existing.steam_playtime_minutes = int(sg.get("playtime_minutes") or 0)
+                        existing.steam_last_synced = (
+                            datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+                        )
+                        existing.source_refs["steam"] = str(sg["app_id"])
+                        updated_count += 1
+                    elif sg.get("install_path"):
+                        existing.working_dir = os.path.normpath(sg["install_path"])
+                        if not existing.exe_path:
+                            existing.exe_path = self._find_steam_game_exe(sg["install_path"]) or ""
+                        updated_count += 1
                     continue
 
                 # 查找 exe 文件
                 exe_path = self._find_steam_game_exe(sg['install_path'])
-                if not exe_path:
-                    continue
 
                 # 添加游戏
                 game = Game(
                     title=sg['name'],
-                    exe_path=exe_path,
+                    exe_path=exe_path or "",
                     working_dir=sg['install_path'],
                     steam_app_id=sg['app_id'],
-                    source="steam"
+                    source="steam",
+                    media_kind="game",
+                    source_refs={"steam": sg["app_id"]},
+                    executable_confirmed=True,
+                    launch_mode="steam",
+                    play_time=int(sg.get("playtime_minutes") or 0) * 60,
+                    steam_playtime_minutes=int(sg.get("playtime_minutes") or 0),
+                    steam_last_synced=datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+                    if sg.get("account_sync") else None,
                 )
                 self.game_manager.games.append(game)
                 count += 1
 
-                # 异步下载 header
-                header_dir = os.path.join(DATA_DIR, 'steam_headers')
-                downloader = SteamHeaderDownloader(game.id, sg['app_id'], header_dir)
-                downloader.finished.connect(self._on_steam_game_header_downloaded)
-                downloader.start()
+                self._queue_steam_header_download(game.id, sg["app_id"])
 
-                # 保持引用
-                if not hasattr(self, '_steam_downloaders'):
-                    self._steam_downloaders = []
-                self._steam_downloaders.append(downloader)
-
-            if count > 0:
+            if count > 0 or updated_count > 0:
                 self.game_manager.save_games()
                 self.refresh_game_list()
                 self.refresh_category_list()
-                QMessageBox.information(self, "导入完成", f"成功导入 {count} 个 Steam 游戏。")
+                QMessageBox.information(
+                    self,
+                    "导入完成",
+                    f"新增 {count} 个，更新 {updated_count} 个 Steam 游戏。",
+                )
             else:
                 QMessageBox.information(self, "导入结果", "未导入任何新游戏（可能已存在）。")
 
     def _find_steam_game_exe(self, install_path):
         """在 Steam 游戏目录中查找主 exe 文件"""
-        if not os.path.exists(install_path):
-            return None
+        return SteamLocalScanner.find_executable(install_path)
 
-        # 常见的 exe 名称模式
-        try:
-            exes = []
-            for f in os.listdir(install_path):
-                if f.lower().endswith('.exe'):
-                    full_path = os.path.join(install_path, f)
-                    # 排除常见的工具/安装程序
-                    lower_f = f.lower()
-                    if any(x in lower_f for x in ['unins', 'setup', 'install', 'crash', 'report', 'update', 'vc_redist', 'directx']):
-                        continue
-                    exes.append((f, os.path.getsize(full_path)))
+    def _queue_steam_header_download(self, game_id, app_id):
+        if not hasattr(self, "_steam_download_queue"):
+            self._steam_download_queue = []
+        if not hasattr(self, "_steam_downloaders"):
+            self._steam_downloaders = []
+        self._steam_download_queue.append((game_id, app_id))
+        self._start_queued_steam_downloads()
 
-            if exes:
-                # 选择最大的 exe（通常是主程序）
-                exes.sort(key=lambda x: x[1], reverse=True)
-                return os.path.join(install_path, exes[0][0])
-        except Exception as e:
-            print(f"Error finding exe in {install_path}: {e}")
-
-        return None
+    def _start_queued_steam_downloads(self):
+        header_dir = os.path.join(DATA_DIR, "steam_headers")
+        while self._steam_download_queue and len(self._steam_downloaders) < 4:
+            game_id, app_id = self._steam_download_queue.pop(0)
+            downloader = SteamHeaderDownloader(game_id, app_id, header_dir)
+            downloader.finished.connect(self._on_steam_game_header_downloaded)
+            self._steam_downloaders.append(downloader)
+            downloader.start()
 
     def _on_steam_game_header_downloaded(self, game_id, local_path):
         """Steam 游戏 header 下载完成"""
@@ -6125,6 +6649,12 @@ class GameLibraryWidget(QWidget):
             if game:
                 game.steam_header_path = local_path
                 self.game_manager.save_games_debounced(800)
+        worker = self.sender()
+        if hasattr(self, "_steam_downloaders") and worker in self._steam_downloaders:
+            self._steam_downloaders.remove(worker)
+        if isinstance(worker, QThread):
+            worker.deleteLater()
+        self._start_queued_steam_downloads()
 
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():
@@ -6167,7 +6697,7 @@ class GameLibraryWidget(QWidget):
 def get_feature():
     return {
         'name': '游戏库',
-        'icon': 'assets/icons/game_pad.png',
+        'icon': 'assets/icons/gamepad.png',
         'category': '娱乐',
         'widget': GameLibraryWidget
     }

@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import subprocess
@@ -6,20 +7,134 @@ import platform
 import requests
 import hashlib
 import time
+import threading
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
                              QTreeWidget, QTreeWidgetItem, QHeaderView,
                              QFileDialog, QMessageBox, QLabel, QAbstractItemView,
                              QMenu, QLineEdit, QInputDialog, QDialog, QComboBox,
                              QFormLayout, QDialogButtonBox, QSplitter,
-                             QTextBrowser, QScrollArea, QTabWidget, QListWidget, QListWidgetItem, QGridLayout, QGroupBox, QStyledItemDelegate, QFrame)
+                             QTextBrowser, QScrollArea, QTabWidget, QListWidget, QListWidgetItem, QGridLayout, QGroupBox, QStyledItemDelegate, QFrame, QSizePolicy)
+from PyQt6.QtWidgets import QTableWidget, QTableWidgetItem
 from PyQt6.QtGui import QAction, QIcon, QPixmap, QImage, QPainter
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize
 from .config_manager import CACHE_DIR, StateManager, ANIPIC_CACHE_DIR, ANITABI_CACHE_DIR, CALENDAR_CACHE_DIR
+from .shell_gateway import ShellGateway
 
 # 配置日志
 logging.basicConfig(level=logging.DEBUG,
                    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("AnimeManager")
+
+BANGUMI_ACCESS_TOKEN_ENV = "BANGUMI_ACCESS_TOKEN"
+BANGUMI_ACCESS_TOKEN_STATE_KEY = "bangumi_access_token"
+ANIME_METADATA_OFFLINE_STATE_KEY = "anime_metadata_offline"
+CALENDAR_CACHE_TTL_SECONDS = 24 * 60 * 60
+MAX_CHARACTER_IMAGE_LOADERS = 8
+
+
+def get_bangumi_access_token():
+    token = os.environ.get(BANGUMI_ACCESS_TOKEN_ENV, "").strip()
+    if token:
+        return token
+    try:
+        return str(StateManager()._state.get(BANGUMI_ACCESS_TOKEN_STATE_KEY, "")).strip()
+    except Exception:
+        return ""
+
+
+def build_bangumi_headers(access_token=None):
+    token = get_bangumi_access_token() if access_token is None else str(access_token).strip()
+    headers = {
+        'User-Agent': os.environ.get(
+            "BANGUMI_USER_AGENT",
+            "PotatoToolbox-AnimeManager/2.0 (Windows desktop metadata client)",
+        ).strip(),
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+    }
+    if token:
+        headers['Authorization'] = f'Bearer {token}'
+    return headers
+
+
+def build_image_request_headers():
+    return {
+        'User-Agent': os.environ.get(
+            "BANGUMI_USER_AGENT",
+            "PotatoToolbox-AnimeManager/2.0 (Windows desktop metadata client)",
+        ).strip(),
+        'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8'
+    }
+
+
+def log_optional_fetch_failure(endpoint, error):
+    logger.warning(f"Optional Bangumi request failed for {endpoint}: {error}")
+
+
+def replace_data_file_atomically(temp_file, data_file):
+    os.replace(temp_file, data_file)
+
+
+def register_background_worker(owner, worker, attr_name="_background_workers"):
+    workers = getattr(owner, attr_name, None)
+    if workers is None:
+        workers = set()
+        setattr(owner, attr_name, workers)
+    workers.add(worker)
+    return worker
+
+
+def cleanup_background_worker(owner, worker, attr_name="_background_workers"):
+    workers = getattr(owner, attr_name, None)
+    if workers is not None:
+        workers.discard(worker)
+
+
+def should_apply_calendar_image_update(current_generation, job_generation, item):
+    return item is not None and current_generation == job_generation
+
+
+def should_apply_character_image_update(current_generation, job_generation, card):
+    return card is not None and current_generation == job_generation
+
+
+def stop_thread_safely(thread, wait_ms=0):
+    if not isinstance(thread, QThread):
+        return
+    try:
+        if thread.isRunning():
+            cancel = getattr(thread, "cancel", None)
+            if callable(cancel):
+                cancel()
+            else:
+                thread.requestInterruption()
+            thread.quit()
+            # Never block the GUI thread here.  The owner keeps a reference
+            # until QThread.finished and can poll its state asynchronously.
+    except Exception:
+        pass
+
+
+def discover_mother_folder_entries(dir_path, existing_paths):
+    entries = []
+    with os.scandir(dir_path) as it:
+        for entry in it:
+            if not entry.is_dir():
+                continue
+            full_path = entry.path.replace('\\', '/')
+            norm_path = os.path.normpath(full_path).lower()
+            if norm_path in existing_paths:
+                continue
+            entries.append({
+                'name': entry.name,
+                'path': full_path,
+                'count': 0,
+                'group': DEFAULT_GROUP,
+                'media_kind': 'auto',
+                'source_refs': {},
+            })
+    return entries
+
 
 def clean_anime_name(raw_name):
     """
@@ -91,6 +206,203 @@ def clean_anime_name(raw_name):
 
     return final_query
 
+
+def game_character_to_anime_dict(character):
+    if hasattr(character, "to_dict"):
+        data = character.to_dict()
+    elif isinstance(character, dict):
+        data = dict(character)
+    else:
+        return {}
+    return {
+        **data,
+        "id": data.get("source_id") or data.get("id"),
+        "name": data.get("name") or data.get("name_jp") or "未知角色",
+        "image": data.get("image_url") or data.get("image") or "",
+        "relation": data.get("role") or data.get("relation") or "",
+        "actors": (
+            [{"name": data.get("cv")}]
+            if data.get("cv")
+            else data.get("actors", [])
+        ),
+    }
+
+
+def unified_metadata_to_folder_payload(metadata):
+    if not metadata:
+        return None
+    if isinstance(metadata, dict):
+        from .metadata.models import GameMetadata
+        metadata = GameMetadata.from_dict(metadata)
+
+    source_refs = {
+        str(key).lower(): str(value)
+        for key, value in (metadata.source_refs or {}).items()
+        if value not in (None, "")
+    }
+    source_key = str(metadata.source or "").lower()
+    if metadata.source_id and source_key:
+        source_refs.setdefault(source_key, str(metadata.source_id))
+
+    scores = dict(metadata.scores or {})
+    if not scores and metadata.score:
+        scores[source_key or "primary"] = {
+            "score": metadata.score,
+            "scale": 10,
+        }
+
+    return {
+        "title_cn": metadata.title_cn or metadata.title,
+        "title_orig": metadata.title,
+        "meta_cover": metadata.cover_url,
+        "meta_summary": metadata.summary,
+        "meta_score": metadata.score,
+        "meta_scores": scores,
+        "meta_rank": None,
+        "meta_date": metadata.release_date,
+        "meta_eps": len(metadata.episodes) if metadata.episodes else None,
+        "meta_developer": metadata.developer,
+        "meta_platforms": list(metadata.platforms or []),
+        "meta_languages": list(metadata.languages or []),
+        "meta_aliases": list(metadata.aliases or []),
+        "meta_tags": list(metadata.tags or []),
+        "meta_characters": [
+            game_character_to_anime_dict(character)
+            for character in metadata.characters or []
+        ],
+        "meta_staff": list(metadata.staff or []),
+        "meta_episodes": list(metadata.episodes or []),
+        "meta_relations": list(metadata.relations or []),
+        "source_refs": source_refs,
+        "primary_source": metadata.source,
+        "media_kind": metadata.media_kind,
+        "external_urls": list(metadata.external_urls or []),
+        "field_sources": dict(metadata.field_sources or {}),
+        "metadata_version": int(metadata.schema_version or 2),
+        "bgm_id": source_refs.get("bangumi"),
+    }
+
+
+def migrate_anime_folder_record(item):
+    """Normalize one legacy anime_manager.json row without touching the input."""
+    if not isinstance(item, dict) or "name" not in item or "path" not in item:
+        return None
+    migrated = dict(item)
+    migrated.setdefault("group", DEFAULT_GROUP)
+    migrated.setdefault("count", 0)
+    source_refs = {
+        str(key).casefold(): str(value)
+        for key, value in (migrated.get("source_refs") or {}).items()
+        if value not in (None, "")
+    }
+    if migrated.get("bgm_id"):
+        source_refs.setdefault("bangumi", str(migrated["bgm_id"]))
+    migrated["source_refs"] = source_refs
+    migrated.setdefault("media_kind", "anime")
+    migrated.setdefault(
+        "primary_source",
+        "Bangumi" if source_refs.get("bangumi") else "",
+    )
+    migrated["metadata_version"] = max(
+        2,
+        int(migrated.get("metadata_version", 0) or 0),
+    )
+    migrated["bgm_id"] = source_refs.get("bangumi")
+    return migrated
+
+
+def build_linked_metadata_records(folder):
+    from .metadata.models import GameMetadata
+
+    source_names = {
+        "bangumi": "Bangumi",
+        "vndb": "VNDB",
+        "ymgal": "Ymgal",
+    }
+    records = []
+    for source_key, source_id in (folder.get("source_refs") or {}).items():
+        source_key = str(source_key).casefold()
+        if source_key not in source_names or not source_id:
+            continue
+        records.append(GameMetadata(
+            source=source_names[source_key],
+            source_id=str(source_id),
+            title=folder.get("title_orig") or folder.get("title_cn") or folder.get("name", ""),
+            title_cn=folder.get("title_cn"),
+            cover_url="",
+            developer=folder.get("meta_developer", ""),
+            release_date=folder.get("meta_date", ""),
+            summary="",
+            score=0,
+            media_kind=folder.get("media_kind") or "visual_novel",
+            source_refs={source_key: str(source_id)},
+        ))
+    return records
+
+
+class LibraryMetadataRefreshWorker(QThread):
+    item_ready = pyqtSignal(str, object)
+    progress_changed = pyqtSignal(int, int, str)
+    completed = pyqtSignal(int, int, bool)
+
+    def __init__(self, manager, folders, parent=None):
+        super().__init__(parent)
+        self.manager = manager
+        self.folders = [dict(folder) for folder in folders]
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        self._cancel_event.set()
+        self.requestInterruption()
+
+    def run(self):
+        from .metadata.http import reset_cancel_event, set_cancel_event
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        cancel_token = set_cancel_event(self._cancel_event)
+        updated = 0
+        failed = 0
+        total = len(self.folders)
+        try:
+            for index, folder in enumerate(self.folders, 1):
+                if self._cancel_event.is_set():
+                    break
+                title = folder.get("title_cn") or folder.get("name") or "未命名作品"
+                self.progress_changed.emit(index - 1, total, f"正在刷新：{title}")
+                records = build_linked_metadata_records(folder)
+                if not records:
+                    failed += 1
+                    continue
+                try:
+                    details = loop.run_until_complete(
+                        self.manager.get_details_many(
+                            records,
+                            folder.get("media_kind") or "visual_novel",
+                        )
+                    )
+                    merged = self.manager.merge_records_with_preferences(
+                        details,
+                        folder.get("field_sources") or {},
+                        folder.get("primary_source"),
+                    )
+                    payload = unified_metadata_to_folder_payload(merged)
+                    if not payload:
+                        failed += 1
+                        continue
+                    self.item_ready.emit(str(folder.get("path") or ""), payload)
+                    updated += 1
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    failed += 1
+                self.progress_changed.emit(index, total, f"已处理：{title}")
+        finally:
+            reset_cancel_event(cancel_token)
+            loop.close()
+            self.completed.emit(updated, failed, self._cancel_event.is_set())
+
+
 def get_feature():
     return {
         'name': '动漫管理',
@@ -111,17 +423,11 @@ class MetadataWorker(QThread):
         self.mode = mode # 'details' (legacy/auto) or 'search' or 'fetch_by_id'
         self.filters = filters
         self.subject_id = subject_id
-        # 你的 Access Token
-        self.access_token = "orZWIXaBWr0BqtGW2zRUW7MEdXDOw8efjsAxWbqR"
+        self.access_token = get_bangumi_access_token()
 
     def run(self):
         try:
-            headers = {
-                'User-Agent': 'PersonalProject/AnimeManager (https://github.com/copilot)',
-                'Authorization': f'Bearer {self.access_token}',
-                'Content-Type': 'application/json',
-                'Accept': 'application/json'
-            }
+            headers = build_bangumi_headers(self.access_token)
 
             if self.mode == 'search':
                 self.do_search(headers)
@@ -156,10 +462,15 @@ class MetadataWorker(QThread):
             "keyword": self.query,
             "filter": req_filters,
             "sort": sort_val,
-            "limit": 10
         }
 
-        resp = requests.post(url, json=payload, headers=headers, timeout=10)
+        resp = requests.post(
+            url,
+            params={"limit": 20, "offset": 0},
+            json=payload,
+            headers=headers,
+            timeout=10,
+        )
         if resp.status_code == 200:
             data = resp.json()
             items = data.get('data', [])
@@ -183,7 +494,10 @@ class MetadataWorker(QThread):
             c_resp = requests.get(f"https://api.bgm.tv/v0/subjects/{subject_id}/characters", headers=headers, timeout=5)
             if c_resp.status_code == 200:
                 chars = c_resp.json()
-        except: pass
+            else:
+                log_optional_fetch_failure("subject characters", f"HTTP {c_resp.status_code}")
+        except Exception as e:
+            log_optional_fetch_failure("subject characters", e)
 
         # 3. Persons (Staff)
         persons = []
@@ -191,7 +505,10 @@ class MetadataWorker(QThread):
             p_resp = requests.get(f"https://api.bgm.tv/v0/subjects/{subject_id}/persons", headers=headers, timeout=5)
             if p_resp.status_code == 200:
                 persons = p_resp.json()
-        except: pass
+            else:
+                log_optional_fetch_failure("subject persons", f"HTTP {p_resp.status_code}")
+        except Exception as e:
+            log_optional_fetch_failure("subject persons", e)
 
         # 4. Relations
         relations = []
@@ -199,7 +516,10 @@ class MetadataWorker(QThread):
             r_resp = requests.get(f"https://api.bgm.tv/v0/subjects/{subject_id}/subjects", headers=headers, timeout=5)
             if r_resp.status_code == 200:
                 relations = r_resp.json()
-        except: pass
+            else:
+                log_optional_fetch_failure("subject relations", f"HTTP {r_resp.status_code}")
+        except Exception as e:
+            log_optional_fetch_failure("subject relations", e)
 
         # 5. Episodes
         episodes = []
@@ -209,7 +529,10 @@ class MetadataWorker(QThread):
             if e_resp.status_code == 200:
                 ep_data = e_resp.json()
                 episodes = ep_data.get('data', [])
-        except: pass
+            else:
+                log_optional_fetch_failure("subject episodes", f"HTTP {e_resp.status_code}")
+        except Exception as e:
+            log_optional_fetch_failure("subject episodes", e)
 
         # Process and emit
         result = self.process_full_data(item, chars, persons, relations, episodes)
@@ -233,7 +556,10 @@ class MetadataWorker(QThread):
                     # v0.yaml: check response. Usually it is directly the schema or {data: ...}
                     # Checking v0.yaml for characters/{id}/subjects response...
                     # It usually returns array of v0_related_subject
-            except: pass
+                else:
+                    log_optional_fetch_failure("character subjects", f"HTTP {s_resp.status_code}")
+            except Exception as e:
+                log_optional_fetch_failure("character subjects", e)
 
             # 3. Related Persons
             persons = []
@@ -241,7 +567,10 @@ class MetadataWorker(QThread):
                 p_resp = requests.get(f"https://api.bgm.tv/v0/characters/{char_id}/persons", headers=headers, timeout=10)
                 if p_resp.status_code == 200:
                     persons = p_resp.json()
-            except: pass
+                else:
+                    log_optional_fetch_failure("character persons", f"HTTP {p_resp.status_code}")
+            except Exception as e:
+                log_optional_fetch_failure("character persons", e)
 
             result = {
                 'type': 'character_details',
@@ -268,7 +597,10 @@ class MetadataWorker(QThread):
                 s_resp = requests.get(f"https://api.bgm.tv/v0/persons/{person_id}/subjects", headers=headers, timeout=10)
                 if s_resp.status_code == 200:
                     subjects = s_resp.json()
-            except: pass
+                else:
+                    log_optional_fetch_failure("person subjects", f"HTTP {s_resp.status_code}")
+            except Exception as e:
+                log_optional_fetch_failure("person subjects", e)
 
             # 3. Voiced Characters
             characters = []
@@ -276,7 +608,10 @@ class MetadataWorker(QThread):
                 c_resp = requests.get(f"https://api.bgm.tv/v0/persons/{person_id}/characters", headers=headers, timeout=10)
                 if c_resp.status_code == 200:
                     characters = c_resp.json()
-            except: pass
+                else:
+                    log_optional_fetch_failure("person characters", f"HTTP {c_resp.status_code}")
+            except Exception as e:
+                log_optional_fetch_failure("person characters", e)
 
             result = {
                 'type': 'person_details',
@@ -307,13 +642,12 @@ class MetadataWorker(QThread):
 
     def do_fetch_calendar(self, headers):
         cache_file = os.path.join(CALENDAR_CACHE_DIR, 'calendar_data.json')
-        week_in_seconds = 7 * 24 * 60 * 60
 
         # 1. 检查缓存是否存在且未过期
         if os.path.exists(cache_file):
             try:
                 mtime = os.path.getmtime(cache_file)
-                if time.time() - mtime < week_in_seconds:
+                if time.time() - mtime < CALENDAR_CACHE_TTL_SECONDS:
                     logger.debug("Calendar cache hit, loading from file.")
                     with open(cache_file, 'r', encoding='utf-8') as f:
                         data = json.load(f)
@@ -560,7 +894,7 @@ class ImageLoader(QThread):
 
             # 3. 缓存未命中，从网络下载
             logger.debug(f"Cache miss, downloading: {self.url}")
-            resp = requests.get(self.url, timeout=10)
+            resp = requests.get(self.url, headers=build_image_request_headers(), timeout=10)
             if resp.status_code == 200:
                 # 4. 保存缓存
                 with open(cache_path, 'wb') as f:
@@ -575,6 +909,41 @@ class ImageLoader(QThread):
         except Exception as e:
             logger.error(f"Failed to load image from {self.url}: {e}")
             pass
+
+
+def calendar_item_image_url(item):
+    if not isinstance(item, dict):
+        return ""
+    images = item.get('images') or {}
+    if not isinstance(images, dict):
+        return ""
+    return (
+        images.get('common')
+        or images.get('large')
+        or images.get('medium')
+        or images.get('grid')
+        or images.get('small')
+        or ""
+    )
+
+
+def iter_calendar_image_jobs(calendar_data):
+    for day_data in calendar_data or []:
+        if not isinstance(day_data, dict):
+            continue
+        for item in day_data.get('items', []) or []:
+            img_url = calendar_item_image_url(item)
+            if img_url:
+                yield item, img_url
+
+
+def iter_character_image_jobs(characters):
+    for character in characters or []:
+        if not isinstance(character, dict):
+            continue
+        img_url = character.get('image')
+        if img_url:
+            yield character, img_url
 
 
 class FolderCountWorker(QThread):
@@ -1417,6 +1786,607 @@ class AdvancedSearchDialog(QDialog):
              # But if user presses Enter in list? or double clicks?
              pass
 
+class MultiSourceSearchDialog(QDialog):
+    """四源作品搜索。控制区分行布局，较窄窗口下也不会挤压控件。"""
+
+    def __init__(self, manager, parent=None, initial_keyword="", initial_kind="visual_novel"):
+        super().__init__(parent)
+        self.manager = manager
+        self.selected_metadata = None
+        self.selected_records = []
+        self.worker = None
+        self.setWindowTitle("搜索动漫 / Galgame 元数据")
+        self.resize(860, 680)
+        self.setMinimumSize(640, 480)
+        self._setup_ui()
+        self.keyword_edit.setText(initial_keyword)
+        kind_index = self.media_combo.findData(initial_kind)
+        if kind_index >= 0:
+            self.media_combo.setCurrentIndex(kind_index)
+
+    def _setup_ui(self):
+        self.setStyleSheet("""
+            QDialog { background: #ffffff; }
+            QGroupBox {
+                border: 1px solid #e5e7eb;
+                border-radius: 8px;
+                margin-top: 12px;
+                padding-top: 10px;
+                font-weight: 600;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 10px;
+                padding: 0 5px;
+            }
+            QLineEdit, QComboBox {
+                min-height: 34px;
+                padding: 0 10px;
+                border: 1px solid #d9dde3;
+                border-radius: 6px;
+                background: #fafafa;
+            }
+            QListWidget {
+                border: 1px solid #e5e7eb;
+                border-radius: 8px;
+                background: #ffffff;
+                outline: none;
+            }
+            QListWidget::item {
+                padding: 8px 10px;
+                border-bottom: 1px solid #f0f1f3;
+            }
+            QListWidget::item:selected {
+                background: #e8f3ff;
+                color: #1f2937;
+            }
+        """)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
+
+        search_group = QGroupBox("搜索条件")
+        controls = QGridLayout(search_group)
+        controls.setContentsMargins(14, 18, 14, 14)
+        controls.setHorizontalSpacing(10)
+        controls.setVerticalSpacing(10)
+        controls.setColumnStretch(1, 1)
+
+        controls.addWidget(QLabel("作品名称"), 0, 0)
+        self.keyword_edit = QLineEdit()
+        self.keyword_edit.setPlaceholderText("输入动画、Galgame 中文名、原名或别名")
+        self.keyword_edit.setClearButtonEnabled(True)
+        self.keyword_edit.returnPressed.connect(self.perform_search)
+        controls.addWidget(self.keyword_edit, 0, 1, 1, 5)
+
+        controls.addWidget(QLabel("作品类型"), 1, 0)
+        self.media_combo = QComboBox()
+        self.media_combo.addItem("Galgame / 视觉小说", "visual_novel")
+        self.media_combo.addItem("动画", "anime")
+        self.media_combo.addItem("自动识别", "auto")
+        self.media_combo.setMinimumWidth(150)
+        controls.addWidget(self.media_combo, 1, 1)
+
+        controls.addWidget(QLabel("数据来源"), 1, 2)
+        self.source_combo = QComboBox()
+        self.source_combo.addItems(["全部", "Bangumi", "VNDB", "Ymgal", "本地"])
+        self.source_combo.setMinimumWidth(120)
+        controls.addWidget(self.source_combo, 1, 3)
+
+        self.search_button = QPushButton("搜索")
+        self.search_button.setMinimumWidth(90)
+        self.search_button.setMinimumHeight(36)
+        self.search_button.setStyleSheet("""
+            QPushButton {
+                background: #1677ff;
+                color: white;
+                border: none;
+                border-radius: 6px;
+                padding: 0 18px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background: #4096ff; }
+            QPushButton:disabled { background: #aeb8c5; }
+        """)
+        self.search_button.clicked.connect(self.perform_search)
+        controls.addWidget(self.search_button, 1, 5)
+        root.addWidget(search_group)
+
+        hint = QLabel(
+            "Galgame 模式会同时检索 Bangumi 游戏条目、VNDB、Ymgal 和本地缓存；"
+            "相似作品仅分组提示，不会自动覆盖资料。可按住 Ctrl 选择同作后关联来源。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #667085; font-size: 12px;")
+        root.addWidget(hint)
+
+        self.results_list = QListWidget()
+        self.results_list.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        self.results_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.results_list.itemDoubleClicked.connect(lambda _item: self.accept_selected())
+        root.addWidget(self.results_list, 1)
+
+        self.status_label = QLabel("请输入作品名称")
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("color: #667085;")
+        root.addWidget(self.status_label)
+
+        footer = QHBoxLayout()
+        footer.addStretch()
+        cancel_button = QPushButton("取消")
+        cancel_button.setMinimumSize(88, 34)
+        cancel_button.clicked.connect(self.reject)
+        footer.addWidget(cancel_button)
+        merge_button = QPushButton("关联所选来源")
+        merge_button.setMinimumSize(118, 34)
+        merge_button.setToolTip("按住 Ctrl 选择同一作品的多个来源后建立关联")
+        merge_button.clicked.connect(self.accept_merged)
+        footer.addWidget(merge_button)
+        select_button = QPushButton("使用所选资料")
+        select_button.setMinimumSize(128, 34)
+        select_button.setStyleSheet("""
+            QPushButton {
+                background: #1677ff; color: white; border: none;
+                border-radius: 6px; padding: 0 16px; font-weight: 600;
+            }
+            QPushButton:hover { background: #4096ff; }
+        """)
+        select_button.clicked.connect(self.accept_selected)
+        footer.addWidget(select_button)
+        root.addLayout(footer)
+
+    def perform_search(self):
+        keyword = self.keyword_edit.text().strip()
+        if not keyword:
+            QMessageBox.information(self, "提示", "请输入作品名称")
+            return
+        if self.worker and self.worker.isRunning():
+            return
+
+        self.results_list.clear()
+        loading = QListWidgetItem("正在检索四个数据源，请稍候…")
+        loading.setFlags(loading.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+        self.results_list.addItem(loading)
+        self.search_button.setEnabled(False)
+        self.status_label.setText("正在搜索…")
+
+        from .metadata import MetadataWorker as UnifiedMetadataWorker
+        self.worker = UnifiedMetadataWorker(self.manager)
+        self.worker.search(
+            keyword,
+            source=self.source_combo.currentText(),
+            media_kind=self.media_combo.currentData(),
+        )
+        self.worker.search_finished.connect(self.display_results)
+        self.worker.status_changed.connect(self.display_source_status)
+        self.worker.finished.connect(lambda: self.search_button.setEnabled(True))
+        self.worker.start()
+
+    def display_results(self, results):
+        self.results_list.clear()
+        if not results:
+            empty = QListWidgetItem("没有找到匹配作品；可更换原文标题或切换数据来源重试。")
+            empty.setFlags(empty.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+            self.results_list.addItem(empty)
+            return
+
+        groups = self.manager.group_results(results)
+        group_sizes = {
+            self.manager.candidate_group_key(item): len(group)
+            for group in groups.values()
+            for item in group
+        }
+        for metadata in results:
+            title = metadata.title_cn or metadata.title or "未命名作品"
+            lines = [f"[{metadata.source}] {title}"]
+            original = metadata.title
+            if original and original != title:
+                lines[0] += f"  /  {original}"
+            details = []
+            if metadata.developer:
+                details.append(metadata.developer)
+            if metadata.release_date:
+                details.append(str(metadata.release_date))
+            if metadata.score:
+                details.append(f"评分 {metadata.score:g}")
+            if metadata.field_sources.get("cache") == "local":
+                details.append("本地缓存")
+            group_size = group_sizes.get(self.manager.candidate_group_key(metadata), 1)
+            if group_size > 1:
+                details.append(f"疑似同作 {group_size} 个来源")
+            if details:
+                lines.append(" · ".join(details))
+
+            item = QListWidgetItem("\n".join(lines))
+            item.setData(Qt.ItemDataRole.UserRole, metadata)
+            item.setToolTip(
+                f"来源 ID: {metadata.source}:{metadata.source_id}\n"
+                "双击或点击“使用所选资料”继续"
+            )
+            item.setSizeHint(QSize(0, 62))
+            self.results_list.addItem(item)
+        self.results_list.setCurrentRow(0)
+
+    def display_source_status(self, status):
+        if not status:
+            self.status_label.setText("搜索完成")
+            return
+        parts = [f"{name}: {message}" for name, message in status.items()]
+        self.status_label.setText("  |  ".join(parts))
+
+    def accept_selected(self):
+        item = self.results_list.currentItem()
+        metadata = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if not metadata:
+            QMessageBox.information(self, "提示", "请先选择一条有效结果")
+            return
+        self.selected_metadata = metadata
+        self.selected_records = [metadata]
+        self.accept()
+
+    def accept_merged(self):
+        selected = [
+            item.data(Qt.ItemDataRole.UserRole)
+            for item in self.results_list.selectedItems()
+            if item.data(Qt.ItemDataRole.UserRole)
+        ]
+        if len(selected) < 2:
+            QMessageBox.information(
+                self,
+                "提示",
+                "请按住 Ctrl 选择同一作品的至少两个数据来源。",
+            )
+            return
+        primary = selected[0]
+        if any(
+            not self.manager._same_candidate(primary, candidate)
+            for candidate in selected[1:]
+        ):
+            QMessageBox.warning(
+                self,
+                "无法关联",
+                "所选结果的标题、发行年份或开发商不一致。为避免错误覆盖，本次没有关联。",
+            )
+            return
+        self.selected_metadata = self.manager.merge_records(
+            selected,
+            primary.source,
+        )
+        self.selected_records = selected
+        self.accept()
+
+    def closeEvent(self, event):
+        if self.worker and self.worker.isRunning():
+            stop_thread_safely(self.worker, 300)
+        super().closeEvent(event)
+
+
+class MetadataMergePreviewDialog(QDialog):
+    """Field-level source selection for records confirmed as the same work."""
+
+    FIELD_DEFINITIONS = (
+        ("中文标题", "title_cn", "single"),
+        ("原始标题", "title", "single"),
+        ("简介", "summary", "single"),
+        ("封面", "cover_url", "single"),
+        ("开发商", "developer", "single"),
+        ("发行日期", "release_date", "single"),
+        ("标签", "tags", "list"),
+        ("平台", "platforms", "list"),
+        ("语言", "languages", "list"),
+        ("角色", "characters", "list"),
+        ("制作人员", "staff", "list"),
+        ("关联作品", "relations", "list"),
+    )
+    SOURCE_PREFERENCES = {
+        "title_cn": ("Ymgal", "Bangumi", "VNDB"),
+        "title": ("VNDB", "Bangumi", "Ymgal"),
+        "summary": ("Ymgal", "Bangumi", "VNDB"),
+        "cover_url": ("Bangumi", "Ymgal", "VNDB"),
+        "developer": ("VNDB", "Ymgal", "Bangumi"),
+        "release_date": ("VNDB", "Ymgal", "Bangumi"),
+    }
+
+    def __init__(self, manager, records, parent=None):
+        super().__init__(parent)
+        self.manager = manager
+        self.records = [record for record in records if record]
+        self.merged_metadata = None
+        self._field_combos = {}
+        self._preview_items = {}
+        self.setWindowTitle("比较并合并多来源资料")
+        self.resize(900, 620)
+        self.setMinimumSize(700, 500)
+        self._setup_ui()
+
+    @staticmethod
+    def _has_value(value):
+        return value not in (None, "", [], {}, ())
+
+    @staticmethod
+    def _preview(value):
+        if isinstance(value, list):
+            if not value:
+                return "无"
+            if hasattr(value[0], "name"):
+                names = [entry.name for entry in value[:8] if getattr(entry, "name", "")]
+                suffix = f" 等 {len(value)} 项" if len(value) > len(names) else ""
+                return "、".join(names) + suffix
+            if isinstance(value[0], dict):
+                names = [
+                    str(entry.get("name") or entry.get("title") or entry.get("relation") or "")
+                    for entry in value[:8]
+                ]
+                names = [name for name in names if name]
+                suffix = f" 等 {len(value)} 项" if len(value) > len(names) else ""
+                return "、".join(names) + suffix if names else f"{len(value)} 项"
+            text = "、".join(str(entry) for entry in value[:10])
+            return text + (f" 等 {len(value)} 项" if len(value) > 10 else "")
+        text = str(value or "无").replace("\r", " ").replace("\n", " ")
+        return text if len(text) <= 180 else f"{text[:177]}…"
+
+    def _setup_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(10)
+
+        title = QLabel("选择每个字段采用的数据来源")
+        title.setStyleSheet("font-size: 18px; font-weight: 700; color: #1f2937;")
+        root.addWidget(title)
+
+        source_text = "、".join(
+            (
+                f"{record.source}:{record.source_id}"
+                + (
+                    "（仅搜索摘要）"
+                    if record.field_sources.get("detail_status") == "search_only"
+                    else "（本地缓存）"
+                    if record.field_sources.get("cache") == "local"
+                    else ""
+                )
+            )
+            for record in self.records
+        )
+        hint = QLabel(
+            f"已获取：{source_text}\n"
+            "评分和来源 ID 会全部保留；列表字段默认合并去重，其他字段可逐项选择。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #667085;")
+        root.addWidget(hint)
+
+        primary_row = QHBoxLayout()
+        primary_row.addWidget(QLabel("主来源"))
+        self.primary_combo = QComboBox()
+        for record in self.records:
+            self.primary_combo.addItem(
+                f"{record.source} · {record.title_cn or record.title}",
+                record.source,
+            )
+        self.primary_combo.setMinimumWidth(220)
+        primary_row.addWidget(self.primary_combo)
+        primary_row.addStretch()
+        root.addLayout(primary_row)
+
+        visible_fields = [
+            definition
+            for definition in self.FIELD_DEFINITIONS
+            if any(self._has_value(getattr(record, definition[1])) for record in self.records)
+        ]
+        self.table = QTableWidget(len(visible_fields), 3)
+        self.table.setHorizontalHeaderLabels(["字段", "采用来源", "内容预览"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(True)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+
+        for row, (label, attr, mode) in enumerate(visible_fields):
+            field_item = QTableWidgetItem(label)
+            field_item.setFlags(field_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.table.setItem(row, 0, field_item)
+
+            combo = QComboBox()
+            available = [
+                (index, record)
+                for index, record in enumerate(self.records)
+                if self._has_value(getattr(record, attr))
+            ]
+            if mode == "list" and len(available) > 1:
+                combo.addItem("合并全部来源", "__all__")
+            for index, record in available:
+                combo.addItem(record.source, index)
+            self.table.setCellWidget(row, 1, combo)
+
+            preview_item = QTableWidgetItem("")
+            preview_item.setFlags(preview_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.table.setItem(row, 2, preview_item)
+            self._field_combos[attr] = combo
+            self._preview_items[attr] = preview_item
+
+            self._set_default_choice(combo, attr, mode, available)
+            combo.currentIndexChanged.connect(
+                lambda _index, field=attr: self._update_preview(field)
+            )
+            self._update_preview(attr)
+
+        self.table.resizeRowsToContents()
+        root.addWidget(self.table, 1)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确认合并")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self._accept_merge)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def _set_default_choice(self, combo, attr, mode, available):
+        if mode == "list" and combo.findData("__all__") >= 0:
+            combo.setCurrentIndex(combo.findData("__all__"))
+            return
+        preferences = self.SOURCE_PREFERENCES.get(attr, ())
+        for source in preferences:
+            for index, record in available:
+                if record.source.casefold() == source.casefold():
+                    combo.setCurrentIndex(combo.findData(index))
+                    return
+        if combo.count():
+            combo.setCurrentIndex(0)
+
+    def _merged_list_value(self, attr):
+        merged = []
+        for record in self.records:
+            for value in getattr(record, attr):
+                if value not in merged:
+                    merged.append(value)
+        return merged
+
+    def _selected_value(self, attr):
+        combo = self._field_combos[attr]
+        selected = combo.currentData()
+        if selected == "__all__":
+            return self._merged_list_value(attr), "multiple"
+        if isinstance(selected, int) and 0 <= selected < len(self.records):
+            record = self.records[selected]
+            return getattr(record, attr), record.source.lower()
+        return None, ""
+
+    def _update_preview(self, attr):
+        value, _source = self._selected_value(attr)
+        self._preview_items[attr].setText(self._preview(value))
+        self.table.resizeRowToContents(self._preview_items[attr].row())
+
+    def _accept_merge(self):
+        primary_source = self.primary_combo.currentData()
+        merged = self.manager.merge_records(self.records, primary_source)
+        if not merged:
+            QMessageBox.warning(self, "无法合并", "没有可用的详情数据。")
+            return
+        for attr in self._field_combos:
+            value, source = self._selected_value(attr)
+            if value is None:
+                continue
+            setattr(merged, attr, list(value) if isinstance(value, list) else value)
+            merged.field_sources[attr] = source
+            if attr == "developer":
+                merged.developers = [
+                    part.strip()
+                    for part in str(value).split(",")
+                    if part.strip()
+                ]
+        primary_record = next(
+            (
+                record for record in self.records
+                if record.source.casefold() == str(primary_source).casefold()
+            ),
+            self.records[0],
+        )
+        merged.source = primary_record.source
+        merged.source_id = primary_record.source_id
+        merged.media_kind = primary_record.media_kind
+        self.merged_metadata = merged
+        self.accept()
+
+
+class SourceLinksDialog(QDialog):
+    SOURCE_ROWS = (
+        ("bangumi", "Bangumi 条目 ID"),
+        ("vndb", "VNDB 条目 ID"),
+        ("ymgal", "Ymgal 游戏 ID"),
+    )
+
+    def __init__(self, source_refs, primary_source="", parent=None):
+        super().__init__(parent)
+        self.source_refs = {}
+        self.setWindowTitle("管理元数据来源关联")
+        self.setMinimumSize(520, 320)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
+
+        title = QLabel("来源关联")
+        title.setStyleSheet("font-size: 18px; font-weight: 700;")
+        root.addWidget(title)
+        hint = QLabel(
+            "填写作品在各数据源中的条目 ID；清空某一行即可解除该来源关联。"
+            "VNDB 可填写 v123 或 123。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #667085;")
+        root.addWidget(hint)
+
+        form = QFormLayout()
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(10)
+        self.edits = {}
+        normalized = {
+            str(key).casefold(): str(value)
+            for key, value in (source_refs or {}).items()
+            if value not in (None, "")
+        }
+        for source, label in self.SOURCE_ROWS:
+            edit = QLineEdit(normalized.get(source, ""))
+            edit.setMinimumHeight(34)
+            edit.setPlaceholderText("未关联")
+            form.addRow(label, edit)
+            self.edits[source] = edit
+
+        self.primary_combo = QComboBox()
+        self.primary_combo.addItem("自动选择", "")
+        for source, _label in self.SOURCE_ROWS:
+            display = "VNDB" if source == "vndb" else source.title()
+            self.primary_combo.addItem(display, source)
+        primary_key = str(primary_source or "").casefold()
+        index = self.primary_combo.findData(primary_key)
+        self.primary_combo.setCurrentIndex(index if index >= 0 else 0)
+        form.addRow("主来源", self.primary_combo)
+        root.addLayout(form)
+        root.addStretch()
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("保存关联")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self._accept_links)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def _accept_links(self):
+        refs = {}
+        for source, edit in self.edits.items():
+            value = edit.text().strip()
+            if not value:
+                continue
+            if source == "bangumi" and not value.isdigit():
+                QMessageBox.warning(self, "ID 格式错误", "Bangumi 条目 ID 应为数字。")
+                edit.setFocus()
+                return
+            if source == "vndb":
+                if value.isdigit():
+                    value = f"v{value}"
+                if not re.fullmatch(r"v\d+", value, flags=re.I):
+                    QMessageBox.warning(self, "ID 格式错误", "VNDB 条目 ID 应类似 v123。")
+                    edit.setFocus()
+                    return
+                value = value.casefold()
+            refs[source] = value
+        self.source_refs = refs
+        self.primary_source = self.primary_combo.currentData() or ""
+        if self.primary_source and self.primary_source not in refs:
+            self.primary_source = next(iter(refs), "")
+        self.accept()
+
+
 # --- Calendar Dialog ---
 
 class CalendarDialog(QDialog):
@@ -1425,7 +2395,12 @@ class CalendarDialog(QDialog):
         self.setWindowTitle("每日放送 - 放送表")
         self.resize(950, 700)
         self.loaders = [] # Keep references to loaders
-        self.max_calendar_image_loaders = 24
+        self.max_calendar_image_loaders = 8
+        self._calendar_image_queue = []
+        self._active_calendar_image_loaders = 0
+        self._retired_calendar_image_loaders = []
+        self._calendar_image_generation = 0
+        self._background_workers = set()
         self._setup_ui()
 
     def _setup_ui(self):
@@ -1509,8 +2484,7 @@ class CalendarDialog(QDialog):
 
     def set_content(self, result):
         data = result.get('data', [])
-        self.loaders.clear() # Clear old loaders
-        started_loaders = 0
+        self._cancel_calendar_image_jobs()
 
         # Clear lists first
         for lw in self.lists: lw.clear()
@@ -1539,10 +2513,7 @@ class CalendarDialog(QDialog):
                 name = item.get('name_cn') or item.get('name')
                 rating = item.get('rating', {}).get('score', 0)
 
-                # Image
-                img_url = ""
-                if 'images' in item and item['images']:
-                    img_url = item['images'].get('common') or item['images'].get('large') or item['images'].get('medium') or item['images'].get('grid')
+                img_url = calendar_item_image_url(item)
 
                 display_text = name
 
@@ -1574,26 +2545,73 @@ class CalendarDialog(QDialog):
 
                 lw.addItem(list_item)
 
-                # Load Image
-                if img_url and started_loaders < self.max_calendar_image_loaders:
-                    # Fix closure issue: define function to handle callback
-                    # And prevent massive thread spawning if possible, but for now just fix the closure and UI update
-                    def update_icon(image, item_ref=list_item):
-                        if not image.isNull():
-                            # 将 QImage 转换为 QPixmap 再传给 QIcon
-                            item_ref.setIcon(QIcon(QPixmap.fromImage(image)))
-                    loader = ImageLoader(img_url)
-                    loader.loaded.connect(update_icon)
-                    # We should manage these loaders better, maybe a thread pool?
-                    # Python QThread start is okay for 20-30 items, but 100+ is heavy.
-                    # QThreadPool is better but ImageLoader inherits QThread.
-                    # Let's start them.
-                    loader.start()
-                    self.loaders.append(loader) # Keep ref to prevent GC
-                    started_loaders += 1
+                if img_url:
+                    self._calendar_image_queue.append((img_url, list_item))
 
+        self._start_next_calendar_image_loaders()
         # Set focus to today
         self.go_to_today()
+
+    def _start_next_calendar_image_loaders(self):
+        while (
+            self._calendar_image_queue
+            and self._active_calendar_image_loaders < self.max_calendar_image_loaders
+        ):
+            img_url, list_item = self._calendar_image_queue.pop(0)
+            loader = ImageLoader(img_url)
+            job_generation = self._calendar_image_generation
+
+            def update_icon(image, item_ref=list_item, generation=job_generation):
+                if (
+                    should_apply_calendar_image_update(self._calendar_image_generation, generation, item_ref)
+                    and not image.isNull()
+                ):
+                    item_ref.setIcon(QIcon(QPixmap.fromImage(image)))
+
+            def on_finished(loader_ref=loader, generation=job_generation):
+                if generation == self._calendar_image_generation:
+                    self._active_calendar_image_loaders = max(0, self._active_calendar_image_loaders - 1)
+                try:
+                    self.loaders.remove(loader_ref)
+                except ValueError:
+                    pass
+                self._release_retired_calendar_image_loader(loader_ref)
+                if generation == self._calendar_image_generation:
+                    self._start_next_calendar_image_loaders()
+
+            loader.loaded.connect(update_icon)
+            loader.finished.connect(on_finished)
+            loader.start()
+            self.loaders.append(loader)
+            self._active_calendar_image_loaders += 1
+
+    def _cancel_calendar_image_jobs(self):
+        self._calendar_image_generation += 1
+        self._calendar_image_queue.clear()
+        old_loaders = list(self.loaders)
+        self.loaders.clear()
+        self._active_calendar_image_loaders = 0
+
+        for loader in old_loaders:
+            stop_thread_safely(loader)
+            if loader not in self._retired_calendar_image_loaders:
+                self._retired_calendar_image_loaders.append(loader)
+                try:
+                    loader.finished.connect(
+                        lambda loader_ref=loader: self._release_retired_calendar_image_loader(loader_ref)
+                    )
+                except Exception:
+                    pass
+
+    def _release_retired_calendar_image_loader(self, loader):
+        try:
+            self._retired_calendar_image_loaders.remove(loader)
+        except ValueError:
+            pass
+
+    def closeEvent(self, event):
+        self._cancel_calendar_image_jobs()
+        super().closeEvent(event)
 
     def go_to_today(self):
         try:
@@ -1623,7 +2641,10 @@ class CalendarDialog(QDialog):
         dialog.set_loading_state()
 
         # We need a worker
-        worker = MetadataWorker("", mode='fetch_by_id', subject_id=sid)
+        worker = register_background_worker(self, MetadataWorker("", mode='fetch_by_id', subject_id=sid))
+
+        def release_worker(*_args, worker_ref=worker):
+            cleanup_background_worker(self, worker_ref)
 
         # We need show_relation_details logic. We can instantiate AnimeManagerWidget? No.
         # We can implement a static helper or just copy the logic.
@@ -1670,7 +2691,9 @@ class CalendarDialog(QDialog):
                 'relations': res.get('meta_relations', [])
             })
 
+        worker.finished.connect(release_worker)
         worker.finished.connect(on_finished)
+        worker.error.connect(release_worker)
         worker.error.connect(lambda e: dialog.summary_text.setText(f"Error: {e}"))
         worker.start()
 
@@ -1767,41 +2790,56 @@ class AnimeManagerWidget(QWidget):
         self.folders = [] # List of dict: {'name': str, 'path': str, 'count': int, 'group': str}
         self._tree_group_cache = {}
         self._tree_item_cache = {}
+        self._background_workers = set()
+        self.char_image_loaders = []
+        self._char_image_queue = []
+        self._active_char_image_loaders = 0
+        self._retired_char_image_loaders = []
+        self._char_image_generation = 0
+        self.max_char_image_loaders = MAX_CHARACTER_IMAGE_LOADERS
+        from .metadata import MetadataManager as UnifiedMetadataManager
+        self.metadata_manager = UnifiedMetadataManager(CACHE_DIR)
+        self.metadata_offline = bool(
+            StateManager()._state.get(ANIME_METADATA_OFFLINE_STATE_KEY, False)
+        )
+        self.metadata_manager.set_offline_mode(self.metadata_offline)
 
         logger.info("Initializing AnimeManagerWidget")
         self._setup_ui()
         self.load_data()
+
+    def _track_background_worker(self, worker):
+        register_background_worker(self, worker)
+
+        def release_worker(*_args, worker_ref=worker):
+            cleanup_background_worker(self, worker_ref)
+
+        for signal_name in ("finished", "search_results", "error"):
+            signal = getattr(worker, signal_name, None)
+            if signal:
+                try:
+                    signal.connect(release_worker)
+                except Exception:
+                    pass
+
+        return worker
 
     def hideEvent(self, event):
         super().hideEvent(event)
         # 页面隐藏时尽量中断后台线程，减少挂起页面资源占用
         for value in list(getattr(self, "__dict__", {}).values()):
             if isinstance(value, QThread):
-                try:
-                    if value.isRunning():
-                        value.requestInterruption()
-                        value.quit()
-                        value.wait(300)
-                except Exception:
-                    pass
+                stop_thread_safely(value, 300)
             elif isinstance(value, list):
                 for v in value:
                     if isinstance(v, QThread):
-                        try:
-                            if v.isRunning():
-                                v.requestInterruption()
-                                v.quit()
-                                v.wait(200)
-                        except Exception:
-                            pass
+                        stop_thread_safely(v, 200)
+            elif isinstance(value, set):
+                for v in list(value):
+                    if isinstance(v, QThread):
+                        stop_thread_safely(v, 200)
         if hasattr(self, "_refresh_worker") and isinstance(self._refresh_worker, QThread):
-            try:
-                if self._refresh_worker.isRunning():
-                    self._refresh_worker.requestInterruption()
-                    self._refresh_worker.quit()
-                    self._refresh_worker.wait(300)
-            except Exception:
-                pass
+            stop_thread_safely(self._refresh_worker, 300)
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
@@ -1810,6 +2848,10 @@ class AnimeManagerWidget(QWidget):
 
         # --- Toolbar ---
         toolbar_widget = QWidget()
+        toolbar_widget.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
         toolbar_widget.setStyleSheet("""
             QWidget {
                 background-color: #ffffff;
@@ -1843,72 +2885,111 @@ class AnimeManagerWidget(QWidget):
                 background-color: #ffffff;
             }
         """)
-        toolbar = QHBoxLayout(toolbar_widget)
-        toolbar.setContentsMargins(15, 10, 15, 10)
-        toolbar.setSpacing(8)
+        toolbar = QVBoxLayout(toolbar_widget)
+        toolbar.setContentsMargins(15, 8, 15, 8)
+        toolbar.setSpacing(6)
 
-        # Search Bar
+        # 第一行只放筛选框和删除操作，让输入框在窄窗口中仍有足够空间。
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
         self.search_bar = QLineEdit()
-        self.search_bar.setPlaceholderText("🔍 搜索动漫名称...")
-        self.search_bar.setFixedWidth(240)
+        self.search_bar.setPlaceholderText("🔍 筛选动漫 / Galgame 资料库…")
+        self.search_bar.setMinimumWidth(180)
+        self.search_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.search_bar.textChanged.connect(self.filter_tree)
-        toolbar.addWidget(self.search_bar)
-
-        toolbar.addSpacing(10)
-
-        # Use helper for cleaner buttons if we had icons, for now text is fine
-        btn_scan = QPushButton("📂 扫描库")
-        btn_scan.setToolTip("选择一个包含多个动漫文件夹的目录进行扫描")
-        btn_scan.clicked.connect(self.scan_mother_folder)
-        toolbar.addWidget(btn_scan)
-
-        btn_add = QPushButton("➕ 添加")
-        btn_add.setToolTip("添加单个动漫文件夹")
-        btn_add.clicked.connect(self.add_single_folder)
-        toolbar.addWidget(btn_add)
-
-        btn_refresh = QPushButton("🔄 刷新")
-        btn_refresh.setToolTip("重新检查所有文件夹的视频数量")
-        btn_refresh.clicked.connect(self.refresh_all)
-        toolbar.addWidget(btn_refresh)
-
-        btn_auto_group = QPushButton("🧩 自动分组")
-        btn_auto_group.setToolTip("尝试根据名称自动归类同系列动漫")
-        btn_auto_group.clicked.connect(self.auto_group_items)
-        toolbar.addWidget(btn_auto_group)
-
-        btn_meta = QPushButton("☁️ 获取元数据")
-        btn_meta.setToolTip("获取或更新当前选中动漫的 Bangumi 元数据")
-        btn_meta.clicked.connect(self.fetch_metadata_for_selected)
-        toolbar.addWidget(btn_meta)
-
-        btn_search = QPushButton("🔍 搜索条目")
-        btn_search.setToolTip("在 Bangumi 进行高级搜索")
-        btn_search.clicked.connect(lambda: self.show_advanced_search())
-        toolbar.addWidget(btn_search)
-
-        toolbar.addSpacing(10)
-
-        # New Buttons
-        btn_calendar = QPushButton("📅 每日放送")
-        btn_calendar.setToolTip("查看每日更新的动漫列表")
-        btn_calendar.clicked.connect(self.show_calendar)
-        toolbar.addWidget(btn_calendar)
-
-        btn_ranking = QPushButton("🏆 排行榜")
-        btn_ranking.setToolTip("查看 Bangumi 动漫/游戏排行")
-        btn_ranking.clicked.connect(self.show_ranking)
-        toolbar.addWidget(btn_ranking)
-
-        toolbar.addStretch()
+        top_row.addWidget(self.search_bar, 1)
 
         btn_del = QPushButton("🗑️ 移除")
+        btn_del.setMinimumWidth(76)
         btn_del.setStyleSheet("""
             QPushButton { color: #ff3b30; }
             QPushButton:hover { background-color: #fff1f0; }
         """)
         btn_del.clicked.connect(self.remove_selected)
-        toolbar.addWidget(btn_del)
+        top_row.addWidget(btn_del)
+
+        self.btn_metadata_mode = QPushButton()
+        self.btn_metadata_mode.setCheckable(True)
+        self.btn_metadata_mode.setChecked(self.metadata_offline)
+        self.btn_metadata_mode.setMinimumWidth(88)
+        self.btn_metadata_mode.setToolTip(
+            "离线时只检索和读取本地元数据缓存，不访问 Bangumi、VNDB 或 Ymgal"
+        )
+        self.btn_metadata_mode.toggled.connect(self.set_metadata_offline_mode)
+        top_row.addWidget(self.btn_metadata_mode)
+        self._update_metadata_mode_button()
+        toolbar.addLayout(top_row)
+
+        # 第二行可横向滚动。按钮保持可读宽度，不会因主窗口变窄而互相挤压。
+        action_scroll = QScrollArea()
+        action_scroll.setWidgetResizable(False)
+        action_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        action_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        action_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        action_scroll.setFixedHeight(52)
+        action_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.action_scroll = action_scroll
+        actions_widget = QWidget()
+        actions = QHBoxLayout(actions_widget)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(6)
+
+        btn_scan = QPushButton("📂 扫描库")
+        btn_scan.setToolTip("选择一个包含多个作品文件夹的目录进行扫描")
+        btn_scan.clicked.connect(self.scan_mother_folder)
+        actions.addWidget(btn_scan)
+
+        btn_add = QPushButton("➕ 添加")
+        btn_add.setToolTip("添加单个作品文件夹")
+        btn_add.clicked.connect(self.add_single_folder)
+        actions.addWidget(btn_add)
+
+        btn_refresh = QPushButton("🔄 刷新")
+        btn_refresh.setToolTip("重新检查所有文件夹的视频数量")
+        btn_refresh.clicked.connect(self.refresh_all)
+        actions.addWidget(btn_refresh)
+
+        btn_auto_group = QPushButton("🧩 自动分组")
+        btn_auto_group.setToolTip("尝试根据名称自动归类同系列动漫")
+        btn_auto_group.clicked.connect(self.auto_group_items)
+        actions.addWidget(btn_auto_group)
+
+        btn_meta = QPushButton("☁️ 获取元数据")
+        btn_meta.setToolTip("从 Bangumi、VNDB、Ymgal 或本地缓存更新当前作品")
+        btn_meta.clicked.connect(self.fetch_metadata_for_selected)
+        actions.addWidget(btn_meta)
+
+        self.btn_refresh_library_metadata = QPushButton("🔗 刷新资料库")
+        self.btn_refresh_library_metadata.setToolTip(
+            "按每个作品已保存的来源关联，排队刷新整个资料库"
+        )
+        self.btn_refresh_library_metadata.clicked.connect(
+            self.refresh_library_metadata
+        )
+        actions.addWidget(self.btn_refresh_library_metadata)
+
+        btn_search = QPushButton("🔍 搜索条目")
+        btn_search.setToolTip("搜索 Bangumi、VNDB、Ymgal 和本地缓存")
+        btn_search.clicked.connect(lambda: self.show_advanced_search())
+        actions.addWidget(btn_search)
+
+        btn_calendar = QPushButton("📅 每日放送")
+        btn_calendar.setToolTip("查看 Bangumi 每日动画放送列表")
+        btn_calendar.clicked.connect(self.show_calendar)
+        actions.addWidget(btn_calendar)
+
+        btn_ranking = QPushButton("🏆 排行榜")
+        btn_ranking.setToolTip("查看 Bangumi 动漫/游戏排行")
+        btn_ranking.clicked.connect(self.show_ranking)
+        actions.addWidget(btn_ranking)
+        actions.addStretch()
+
+        for button in actions_widget.findChildren(QPushButton):
+            button.setMinimumHeight(34)
+            button.setMinimumWidth(max(78, button.sizeHint().width()))
+        actions_widget.setMinimumWidth(actions_widget.sizeHint().width())
+        action_scroll.setWidget(actions_widget)
+        toolbar.addWidget(action_scroll)
 
         layout.addWidget(toolbar_widget)
 
@@ -1920,12 +3001,12 @@ class AnimeManagerWidget(QWidget):
                 background-color: #e0e0e0;
             }
         """)
-        layout.addWidget(self.splitter)
+        layout.addWidget(self.splitter, 1)
 
         # --- Left: Tree Widget ---
         self.tree = QTreeWidget()
         self.tree.setColumnCount(3)
-        self.tree.setHeaderLabels(["动漫列表", "路径", "视频"])
+        self.tree.setHeaderLabels(["作品列表", "路径", "媒体"])
         self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
@@ -2049,6 +3130,11 @@ class AnimeManagerWidget(QWidget):
         # --- Status Bar ---
         self.status_label = QLabel("就绪")
         self.status_label.setStyleSheet("color: #666; font-size: 12px; margin-left: 5px;")
+        self.status_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+        self.status_label.setMinimumHeight(24)
         layout.addWidget(self.status_label)
 
     def setup_overview_tab(self):
@@ -2060,7 +3146,9 @@ class AnimeManagerWidget(QWidget):
         left_layout = QVBoxLayout()
         self.cover_label = QLabel("无封面")
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover_label.setFixedSize(220, 310)
+        self.cover_label.setMinimumSize(170, 240)
+        self.cover_label.setMaximumSize(220, 310)
+        self.cover_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self.cover_label.setStyleSheet("background-color: #f0f0f0; border-radius: 8px; border: 1px solid #eee;")
         self.cover_label.setScaledContents(True)
         left_layout.addWidget(self.cover_label)
@@ -2111,30 +3199,42 @@ class AnimeManagerWidget(QWidget):
         info_card.setStyleSheet(".QFrame { background-color: #f8f9fa; border-radius: 8px; padding: 10px; }")
         grid_layout = QVBoxLayout(info_card)
         grid = QGridLayout()
-        grid.setVerticalSpacing(12)
-        grid.setHorizontalSpacing(20)
+        grid.setVerticalSpacing(10)
+        grid.setHorizontalSpacing(12)
+        grid.setColumnStretch(1, 1)
 
         # Helper to style grid labels
-        def add_label_pair(row, col, title, value_widget):
+        def add_label_pair(row, title, value_widget):
             lbl = QLabel(title)
             lbl.setStyleSheet("color: #777; font-weight: 600; font-size: 13px;")
-            grid.addWidget(lbl, row, col)
+            lbl.setMinimumWidth(66)
+            grid.addWidget(lbl, row, 0)
             value_widget.setStyleSheet("color: #333; font-size: 13px;")
-            grid.addWidget(value_widget, row, col+1)
+            value_widget.setWordWrap(True)
+            grid.addWidget(value_widget, row, 1)
 
         self.score_label = QLabel("-")
         self.score_label.setStyleSheet("color: #ff9800; font-weight: 900; font-size: 20px;")
-        add_label_pair(0, 0, "评分", self.score_label)
+        add_label_pair(0, "评分", self.score_label)
 
         self.rank_label = QLabel("-")
         self.rank_label.setStyleSheet("color: #333; font-weight: bold; background-color: #e0e0e0; border-radius: 4px; padding: 2px 6px;")
-        add_label_pair(0, 2, "排名", self.rank_label)
+        add_label_pair(1, "排名", self.rank_label)
 
         self.date_label = QLabel("-")
-        add_label_pair(1, 0, "放送开始", self.date_label)
+        add_label_pair(2, "发行日期", self.date_label)
 
         self.eps_label = QLabel("-")
-        add_label_pair(1, 2, "话数", self.eps_label)
+        add_label_pair(3, "章节数量", self.eps_label)
+
+        self.source_label = QLabel("-")
+        add_label_pair(4, "资料来源", self.source_label)
+
+        self.developer_label = QLabel("-")
+        add_label_pair(5, "制作 / 开发", self.developer_label)
+
+        self.platform_label = QLabel("-")
+        add_label_pair(6, "平台 / 语言", self.platform_label)
 
         grid_layout.addLayout(grid)
         right_layout.addWidget(info_card)
@@ -2228,24 +3328,11 @@ class AnimeManagerWidget(QWidget):
         # 2. 创建一个容器QWidget来存放所有卡片
         self.chars_container = QWidget()
 
-        # 3. 为容器设置一个网格布局
-        # 3. 为容器设置一个水平布局
-        self.chars_layout = QHBoxLayout(self.chars_container)
-        self.chars_layout.setSpacing(15)
-        self.chars_layout.setContentsMargins(0, 0, 0, 0)
-        self.chars_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-
-        # --- [关键修改] 初始化时就创建好 4 个固定的列布局 ---
-        self.char_columns = [] # 用来存储这4个列的引用
-        for _ in range(4):
-            col_layout = QVBoxLayout()
-            col_layout.setSpacing(15)
-            col_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-            self.chars_layout.addLayout(col_layout)
-            self.char_columns.append(col_layout)
-
-        # 在右侧加一个弹簧，防止列被拉得太宽
-        self.chars_layout.addStretch()
+        # 使用可变列数网格。详情面板变窄时减少列数，卡片不会被压扁。
+        self.chars_grid = QGridLayout(self.chars_container)
+        self.chars_grid.setSpacing(15)
+        self.chars_grid.setContentsMargins(0, 0, 0, 0)
+        self.chars_grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
 
         # 4. 将容器放入滚动区域
         scroll_area.setWidget(self.chars_container)
@@ -2362,7 +3449,7 @@ class AnimeManagerWidget(QWidget):
         else:
             # Start worker
             dialog.set_loading_state()
-            self.detail_worker = MetadataWorker("", mode='fetch_character', subject_id=cid)
+            self.detail_worker = self._track_background_worker(MetadataWorker("", mode='fetch_character', subject_id=cid))
             self.detail_worker.finished.connect(lambda res: self.on_char_fetched(cid, res, dialog))
             self.detail_worker.error.connect(lambda e: self.status_label.setText(f"获取角色详情失败: {e}"))
             self.detail_worker.start()
@@ -2380,7 +3467,7 @@ class AnimeManagerWidget(QWidget):
 
          dialog = DetailDialog(self, f"人物详情: {data.get('name','')}")
 
-         self.detail_worker = MetadataWorker("", mode='fetch_person', subject_id=data['id'])
+         self.detail_worker = self._track_background_worker(MetadataWorker("", mode='fetch_person', subject_id=data['id']))
          self.detail_worker.finished.connect(dialog.set_content)
          self.detail_worker.error.connect(lambda e: self.status_label.setText(f"获取人物详情失败: {e}"))
          self.detail_worker.start()
@@ -2401,7 +3488,7 @@ class AnimeManagerWidget(QWidget):
 
         # Start worker first
         self.status_label.setText(f"获取章节信息: {ep_name}...")
-        self.ep_worker = MetadataWorker("", mode='fetch_episode', subject_id=ep_id)
+        self.ep_worker = self._track_background_worker(MetadataWorker("", mode='fetch_episode', subject_id=ep_id))
         self.ep_worker.finished.connect(lambda res: self.show_episode_dialog(ep_name, res))
         self.ep_worker.error.connect(lambda e: self.status_label.setText(f"获取章节失败: {e}"))
         self.ep_worker.start()
@@ -2425,7 +3512,7 @@ class AnimeManagerWidget(QWidget):
         else:
             dialog.set_loading_state()
             # Use existing MetadataWorker to fetch by ID (returns main panel format)
-            self.relation_worker = MetadataWorker("", mode='fetch_by_id', subject_id=sid)
+            self.relation_worker = self._track_background_worker(MetadataWorker("", mode='fetch_by_id', subject_id=sid))
             self.relation_worker.finished.connect(lambda res: self.on_relation_fetched(sid, dialog, res))
             self.relation_worker.error.connect(lambda e: dialog.summary_text.setHtml(f"<p style='color:red;'>获取失败: {e}</p>"))
             self.relation_worker.start()
@@ -2444,10 +3531,38 @@ class AnimeManagerWidget(QWidget):
 
         # Construct infobox for subject
         infobox = []
-        if result.get('meta_date'): infobox.append({'key': '放送开始', 'value': result['meta_date']})
+        date_label = "放送开始" if result.get("media_kind") == "anime" else "发行日期"
+        if result.get('meta_date'): infobox.append({'key': date_label, 'value': result['meta_date']})
         if result.get('meta_eps'): infobox.append({'key': '话数', 'value': str(result['meta_eps'])})
-        if result.get('meta_score'): infobox.append({'key': '评分', 'value': f"{result['meta_score']}"})
+        scores = result.get("meta_scores") or {}
+        if scores:
+            for source, score_data in scores.items():
+                if not isinstance(score_data, dict) or not score_data.get("score"):
+                    continue
+                score_text = str(score_data["score"])
+                if score_data.get("votes"):
+                    score_text += f"（{score_data['votes']}票）"
+                infobox.append({
+                    "key": f"{str(source).upper() if str(source).lower() == 'vndb' else str(source).title()} 评分",
+                    "value": score_text,
+                })
+        elif result.get('meta_score'):
+            infobox.append({'key': '评分', 'value': f"{result['meta_score']}"})
         if result.get('meta_rank'): infobox.append({'key': '排名', 'value': f"#{result['meta_rank']}"})
+        if result.get("meta_developer"):
+            infobox.append({"key": "制作 / 开发", "value": result["meta_developer"]})
+        if result.get("meta_platforms"):
+            infobox.append({"key": "平台", "value": "、".join(result["meta_platforms"])})
+        if result.get("meta_languages"):
+            infobox.append({"key": "语言", "value": "、".join(result["meta_languages"])})
+        if result.get("source_refs"):
+            infobox.append({
+                "key": "来源关联",
+                "value": "、".join(
+                    f"{source}:{source_id}"
+                    for source, source_id in result["source_refs"].items()
+                ),
+            })
 
         details['infobox'] = infobox
 
@@ -2471,7 +3586,7 @@ class AnimeManagerWidget(QWidget):
             dialog.set_loading_state()
 
             # Ensure we create a new worker instance every time
-            self.cal_worker = MetadataWorker("", mode='fetch_calendar')
+            self.cal_worker = self._track_background_worker(MetadataWorker("", mode='fetch_calendar'))
 
             # Use safe robust connection with try/catch inside parsing
             self.cal_worker.finished.connect(lambda res: self._safe_set_calendar_content(dialog, res))
@@ -2575,20 +3690,20 @@ class AnimeManagerWidget(QWidget):
                     data = json.load(f)
 
                 validated_data = []
+                migrated_changed = False
                 if isinstance(data, list):
                     for item in data:
-                        if isinstance(item, dict) and 'name' in item and 'path' in item:
-                            # 兼容旧数据：添加 group 字段
-                            if 'group' not in item:
-                                item['group'] = DEFAULT_GROUP
-                            if 'count' not in item:
-                                item['count'] = 0
-                            validated_data.append(item)
+                        migrated = migrate_anime_folder_record(item)
+                        if migrated is not None:
+                            validated_data.append(migrated)
+                            migrated_changed = migrated_changed or migrated != item
                         else:
                             logger.warning(f"Skipping invalid data item: {item}")
 
                 self.folders = validated_data
                 logger.info(f"Loaded {len(self.folders)} folders successfully")
+                if migrated_changed:
+                    self.save_data()
 
             except Exception as e:
                 logger.error(f"Error loading data: {e}", exc_info=True)
@@ -2603,9 +3718,7 @@ class AnimeManagerWidget(QWidget):
             with open(temp_file, 'w', encoding='utf-8') as f:
                 json.dump(self.folders, f, ensure_ascii=False, indent=4)
 
-            if os.path.exists(self.data_file):
-                os.remove(self.data_file)
-            os.rename(temp_file, self.data_file)
+            replace_data_file_atomically(temp_file, self.data_file)
         except Exception as e:
             logger.error(f"Error saving data: {e}", exc_info=True)
             QMessageBox.critical(self, "错误", f"保存数据失败: {e}")
@@ -2719,7 +3832,7 @@ class AnimeManagerWidget(QWidget):
             for key in stale_item_keys:
                 self._tree_item_cache.pop(key, None)
 
-            self.status_label.setText(f"共管理 {len(self.folders)} 个动漫文件夹")
+            self.status_label.setText(f"共管理 {len(self.folders)} 个作品文件夹")
         finally:
             self.tree.setUpdatesEnabled(True)
             self.tree.blockSignals(False)
@@ -2774,36 +3887,52 @@ class AnimeManagerWidget(QWidget):
         dir_path = QFileDialog.getExistingDirectory(self, "选择母文件夹")
         if not dir_path: return
 
-        self.status_label.setText(f"Scanning {dir_path}...")
-        from PyQt6.QtWidgets import QApplication
-        QApplication.processEvents()
+        self.status_label.setText(f"扫描 {dir_path}...")
 
         existing_paths = {os.path.normpath(f['path']).lower() for f in self.folders}
-        added = 0
 
         try:
-            with os.scandir(dir_path) as it:
-                for entry in it:
-                    if entry.is_dir():
-                        full_path = entry.path.replace('\\', '/')
-                        norm_path = os.path.normpath(full_path).lower()
-                        if norm_path in existing_paths: continue
-
-                        cnt = self.count_videos(full_path)
-                        if cnt > 0:
-                            self.folders.append({
-                                'name': entry.name,
-                                'path': full_path,
-                                'count': cnt,
-                                'group': DEFAULT_GROUP
-                            })
-                            added += 1
+            new_entries = discover_mother_folder_entries(dir_path, existing_paths)
         except Exception as e:
             QMessageBox.critical(self, "Error", str(e))
+            return
+
+        added = len(new_entries)
+        if new_entries:
+            self.folders.extend(new_entries)
 
         self.save_data()
         self.refresh_tree()
-        QMessageBox.information(self, "扫描完成", f"新增 {added} 个文件夹")
+        if new_entries:
+            added_paths = {os.path.normpath(entry['path']).lower() for entry in new_entries}
+            self.status_label.setText(f"新增 {added} 个候选文件夹，正在后台统计视频数量...")
+            self._scan_worker = self._track_background_worker(FolderCountWorker(new_entries))
+            self._scan_worker.finished.connect(
+                lambda counts, paths=added_paths: self._on_scan_mother_counts_finished(counts, paths)
+            )
+            self._scan_worker.start()
+        QMessageBox.information(self, "扫描完成", f"新增 {added} 个候选文件夹，视频数量将在后台刷新")
+
+    def _on_scan_mother_counts_finished(self, counts_by_path, added_paths):
+        self._on_refresh_all_finished(counts_by_path)
+        normalized_counts = {
+            os.path.normpath(path).lower(): count
+            for path, count in counts_by_path.items()
+            if path
+        }
+        before = len(self.folders)
+        self.folders = [
+            folder for folder in self.folders
+            if (
+                os.path.normpath(folder.get('path', '')).lower() not in added_paths
+                or normalized_counts.get(os.path.normpath(folder.get('path', '')).lower(), 0) > 0
+            )
+        ]
+        removed = before - len(self.folders)
+        if removed:
+            self.save_data()
+            self.refresh_tree()
+        self.status_label.setText(f"母文件夹扫描完成，移除 {removed} 个无视频文件夹")
 
     def add_single_folder(self):
         last_path = StateManager().get_last_path("anime_single")
@@ -2821,10 +3950,37 @@ class AnimeManagerWidget(QWidget):
             'name': os.path.basename(full_path),
             'path': full_path,
             'count': self.count_videos(full_path),
-            'group': DEFAULT_GROUP
+            'group': DEFAULT_GROUP,
+            'media_kind': 'auto',
+            'source_refs': {},
         })
         self.save_data()
         self.refresh_tree()
+
+    def _update_metadata_mode_button(self):
+        if not hasattr(self, "btn_metadata_mode"):
+            return
+        if self.btn_metadata_mode.isChecked():
+            self.btn_metadata_mode.setText("📴 离线")
+            self.btn_metadata_mode.setStyleSheet(
+                "QPushButton { color: #b54708; background: #fff7ed; }"
+            )
+        else:
+            self.btn_metadata_mode.setText("🌐 在线")
+            self.btn_metadata_mode.setStyleSheet("")
+
+    def set_metadata_offline_mode(self, enabled):
+        self.metadata_offline = bool(enabled)
+        self.metadata_manager.set_offline_mode(self.metadata_offline)
+        state = StateManager()
+        state._state[ANIME_METADATA_OFFLINE_STATE_KEY] = self.metadata_offline
+        state.save_state()
+        self._update_metadata_mode_button()
+        self.status_label.setText(
+            "元数据已切换为离线缓存模式"
+            if self.metadata_offline
+            else "元数据已切换为在线模式"
+        )
 
     def fetch_metadata_for_selected(self):
         selected_items = self.tree.selectedItems()
@@ -2980,10 +4136,23 @@ class AnimeManagerWidget(QWidget):
             open_action.triggered.connect(lambda: self.open_folder(item))
             menu.addAction(open_action)
 
-            fetch_action = QAction("获取/更新 元数据 (Bangumi)", self)
+            fetch_action = QAction("搜索并更新元数据（多来源）", self)
             fetch_action.setIcon(QIcon("assets/icons/cloud_download.png")) # Optional
             fetch_action.triggered.connect(lambda: self.fetch_metadata_for_item(item))
             menu.addAction(fetch_action)
+
+            folder_data = item.data(0, Qt.ItemDataRole.UserRole) or {}
+            manage_sources_action = QAction("管理来源关联…", self)
+            manage_sources_action.triggered.connect(
+                lambda: self.manage_source_links(item)
+            )
+            menu.addAction(manage_sources_action)
+            if len(folder_data.get("source_refs") or {}) > 1:
+                refresh_sources_action = QAction("刷新已关联的全部来源", self)
+                refresh_sources_action.triggered.connect(
+                    lambda: self.refresh_linked_sources(item)
+                )
+                menu.addAction(refresh_sources_action)
 
             menu.addSeparator()
 
@@ -3013,12 +4182,9 @@ class AnimeManagerWidget(QWidget):
     def open_folder(self, item):
         path = item.text(1)
         if os.path.exists(path):
-            try:
-                if platform.system() == "Windows": os.startfile(path)
-                elif platform.system() == "Darwin": subprocess.call(["open", path])
-                else: subprocess.call(["xdg-open", path])
-            except Exception as e:
-                QMessageBox.warning(self, "错误", str(e))
+            if not ShellGateway.open_folder(path):
+                QApplication.clipboard().setText(path)
+                QMessageBox.warning(self, "提示", "Explorer 暂时不可用，路径已复制到剪贴板。")
         else:
             QMessageBox.warning(self, "Error", "Path not found")
 
@@ -3114,32 +4280,34 @@ class AnimeManagerWidget(QWidget):
             return
 
         data = self.current_selected_data
-        # Use CN title or original name or folder name
-        query = data.get('title_cn') or data.get('title_orig') or data.get('name')
-        if not query: return
-
         url = ""
-        import urllib.parse
-        encoded_query = urllib.parse.quote(query)
-
-        if platform_key == "bgm":
-            if data.get('bgm_id'):
-                url = f"https://bgm.tv/subject/{data['bgm_id']}"
-            else:
-                url = f"https://bgm.tv/subject_search/{encoded_query}?cat=2"
+        external_urls = data.get("external_urls") or []
+        if external_urls and isinstance(external_urls[0], dict):
+            url = external_urls[0].get("url") or ""
+        source_refs = data.get("source_refs") or {}
+        primary_source = str(data.get("primary_source") or "").casefold()
+        if not url and primary_source == "bangumi" and source_refs.get("bangumi"):
+            url = f"https://bgm.tv/subject/{source_refs['bangumi']}"
+        elif not url and primary_source == "vndb" and source_refs.get("vndb"):
+            url = f"https://vndb.org/{source_refs['vndb']}"
 
         if url:
              import webbrowser
              webbrowser.open(url)
 
     def clear_details_panel(self):
-        self.title_label.setText("选择动漫查看详情")
+        self.title_label.setText("选择作品查看详情")
         self.orig_title_label.setText("")
         self.summary_text.setText("暂无简介")
         self.score_label.setText("-")
         self.rank_label.setText("-")
         self.date_label.setText("-")
         self.eps_label.setText("-")
+        self.source_label.setText("-")
+        self.developer_label.setText("-")
+        self.platform_label.setText("-")
+        self.btn_bgm.setText("在资料来源查看")
+        self.btn_bgm.setEnabled(False)
 
         # Clear tags buttons
         self._populate_tags_buttons([])
@@ -3147,13 +4315,12 @@ class AnimeManagerWidget(QWidget):
         self.cover_label.setText("无封面")
         self.cover_label.setPixmap(QPixmap())
 
-        if hasattr(self, 'char_columns'):
-            for col_layout in self.char_columns:
-                while col_layout.count():
-                    item = col_layout.takeAt(0)
-                    widget = item.widget()
-                    if widget:
-                        widget.deleteLater()
+        if hasattr(self, "chars_grid"):
+            while self.chars_grid.count():
+                layout_item = self.chars_grid.takeAt(0)
+                widget = layout_item.widget()
+                if widget:
+                    widget.deleteLater()
 
         self.staff_list.clear()
         self.eps_list.clear()
@@ -3174,6 +4341,14 @@ class AnimeManagerWidget(QWidget):
             self.cover_label.setPixmap(QPixmap.fromImage(scaled_image))
 
     def on_meta_fetched(self, item, result):
+        if not result:
+            QMessageBox.warning(
+                self,
+                "获取失败",
+                "在线来源与本地缓存都未能返回详情，请稍后重试。",
+            )
+            self.status_label.setText("元数据获取失败")
+            return
         data = item.data(0, Qt.ItemDataRole.UserRole)
         # Merge result into data
         data.update(result)
@@ -3192,7 +4367,7 @@ class AnimeManagerWidget(QWidget):
 
         self.save_data()
         self.status_label.setText("元数据更新完成")
-        QMessageBox.information(self, "成功", f"已更新: {result['title_cn']}")
+        QMessageBox.information(self, "成功", f"已更新: {result.get('title_cn') or data.get('name')}")
         if item.isSelected():
             self.update_details_panel(data)
 
@@ -3256,6 +4431,60 @@ class AnimeManagerWidget(QWidget):
             dialog.tags_edit.setText(tag)
         dialog.exec()
 
+    def _cancel_character_image_jobs(self):
+        self._char_image_generation += 1
+        self._char_image_queue.clear()
+        old_loaders = list(getattr(self, "char_image_loaders", []))
+        self.char_image_loaders = []
+        self._active_char_image_loaders = 0
+
+        for loader in old_loaders:
+            stop_thread_safely(loader)
+            if loader not in self._retired_char_image_loaders:
+                self._retired_char_image_loaders.append(loader)
+                try:
+                    loader.finished.connect(
+                        lambda loader_ref=loader: self._release_retired_character_image_loader(loader_ref)
+                    )
+                except Exception:
+                    pass
+
+    def _release_retired_character_image_loader(self, loader):
+        try:
+            self._retired_char_image_loaders.remove(loader)
+        except ValueError:
+            pass
+
+    def _start_next_character_image_loaders(self):
+        while (
+            self._char_image_queue
+            and self._active_char_image_loaders < self.max_char_image_loaders
+        ):
+            img_url, card = self._char_image_queue.pop(0)
+            loader = ImageLoader(img_url)
+            job_generation = self._char_image_generation
+
+            def update_card(image, card_ref=card, generation=job_generation):
+                if should_apply_character_image_update(self._char_image_generation, generation, card_ref):
+                    card_ref.set_image(image)
+
+            def on_finished(loader_ref=loader, generation=job_generation):
+                if generation == self._char_image_generation:
+                    self._active_char_image_loaders = max(0, self._active_char_image_loaders - 1)
+                try:
+                    self.char_image_loaders.remove(loader_ref)
+                except ValueError:
+                    pass
+                self._release_retired_character_image_loader(loader_ref)
+                if generation == self._char_image_generation:
+                    self._start_next_character_image_loaders()
+
+            loader.loaded.connect(update_card)
+            loader.finished.connect(on_finished)
+            loader.start()
+            self.char_image_loaders.append(loader)
+            self._active_char_image_loaders += 1
+
     def update_details_panel(self, data):
         if not data: return
 
@@ -3263,10 +4492,48 @@ class AnimeManagerWidget(QWidget):
         self.title_label.setText(data.get('title_cn') or data.get('name', '未知'))
         self.orig_title_label.setText(data.get('title_orig', ''))
         self.summary_text.setText(data.get('meta_summary', '暂无简介'))
-        self.score_label.setText(str(data.get('meta_score', '-')))
+        scores = data.get("meta_scores") or {}
+        score_parts = []
+        for source, score_data in scores.items():
+            if not isinstance(score_data, dict):
+                continue
+            score_value = score_data.get("score")
+            if score_value not in (None, "", 0, 0.0):
+                votes = score_data.get("votes")
+                label = str(source).upper() if str(source).lower() == "vndb" else str(source).title()
+                text = f"{label} {score_value}"
+                if votes:
+                    text += f"（{votes}票）"
+                score_parts.append(text)
+        self.score_label.setText(
+            "  |  ".join(score_parts)
+            or str(data.get("meta_score", "-"))
+        )
         self.rank_label.setText(str(data.get('meta_rank', '-')))
         self.date_label.setText(str(data.get('meta_date', '未知')))
         self.eps_label.setText(str(data.get('meta_eps', '-')))
+        primary_source = data.get("primary_source") or "-"
+        source_refs = data.get("source_refs") or {}
+        source_ref_text = "、".join(
+            f"{source}:{source_id}"
+            for source, source_id in source_refs.items()
+        )
+        self.source_label.setText(
+            f"{primary_source}  ·  {source_ref_text}"
+            if source_ref_text
+            else str(primary_source)
+        )
+        self.developer_label.setText(data.get("meta_developer") or "-")
+        platform_parts = list(data.get("meta_platforms") or [])
+        platform_parts.extend(
+            language for language in data.get("meta_languages") or []
+            if language not in platform_parts
+        )
+        self.platform_label.setText("、".join(platform_parts) or "-")
+
+        links = data.get("external_urls") or []
+        self.btn_bgm.setEnabled(bool(links or source_refs.get("bangumi") or source_refs.get("vndb")))
+        self.btn_bgm.setText(f"在 {primary_source} 查看" if primary_source != "-" else "在资料来源查看")
         tags = data.get('meta_tags', [])
 
         # Update tags with clickable buttons
@@ -3279,7 +4546,6 @@ class AnimeManagerWidget(QWidget):
                 try:
                     self._cover_loader.requestInterruption()
                     self._cover_loader.quit()
-                    self._cover_loader.wait(200)
                 except Exception:
                     pass
             loader = ImageLoader(cover_url)
@@ -3299,24 +4565,22 @@ class AnimeManagerWidget(QWidget):
         # --- [修改开始] 使用预先创建好的列 ---
 
         # 1. 清空现有的卡片 (但不删除布局本身)
-        if hasattr(self, 'char_columns'):
-            for col_layout in self.char_columns:
-                # 循环删除列中的所有控件
-                while col_layout.count():
-                    item = col_layout.takeAt(0)
-                    widget = item.widget()
-                    if widget:
-                        widget.deleteLater()
+        if hasattr(self, "chars_grid"):
+            while self.chars_grid.count():
+                layout_item = self.chars_grid.takeAt(0)
+                widget = layout_item.widget()
+                if widget:
+                    widget.deleteLater()
         else:
             # 如果因为某种原因没初始化(防御性代码)，重新初始化一次
             self.setup_chars_tab()
 
-        self.char_image_loaders = []
-        max_char_image_loaders = 24
-        started_char_loaders = 0
+        self._cancel_character_image_jobs()
         chars = data.get('meta_characters', [])
 
         card_width = 125
+        available_width = max(160, self.tab_chars.width() - 30)
+        column_count = max(1, min(4, available_width // (card_width + 15)))
 
         for i, c in enumerate(chars):
             # 创建角色卡片
@@ -3329,22 +4593,20 @@ class AnimeManagerWidget(QWidget):
                 lambda current_card=card: self.show_char_details_from_card(current_card)
             )
 
-            # --- [核心] 直接添加到对应的列中 ---
-            # 这里的 self.char_columns 是我们在 setup_chars_tab 里创建好的
-            if hasattr(self, 'char_columns') and self.char_columns:
-                target_column = self.char_columns[i % 4]
-                target_column.addWidget(card)
+            if hasattr(self, "chars_grid"):
+                self.chars_grid.addWidget(
+                    card,
+                    i // column_count,
+                    i % column_count,
+                    alignment=Qt.AlignmentFlag.AlignTop,
+                )
 
             # 异步加载图片
             img_url = c.get('image')
-            if img_url and started_char_loaders < max_char_image_loaders:
-                loader = ImageLoader(img_url)
-                loader.loaded.connect(
-                    lambda image, current_card=card: current_card.set_image(image)
-                )
-                loader.start()
-                self.char_image_loaders.append(loader)
-                started_char_loaders += 1
+            if img_url:
+                self._char_image_queue.append((img_url, card))
+
+        self._start_next_character_image_loaders()
 
         # --- [修改结束] ---
 
@@ -3360,6 +4622,7 @@ class AnimeManagerWidget(QWidget):
         # 4. Episodes
         self.eps_list.clear()
         eps = data.get('meta_episodes', [])
+        self.tabs.setTabVisible(3, bool(eps))
         # Group by type: 0=Main, 1=SP, 2=OP, 3=ED
         type_names = {0: "本篇", 1: "SP", 2: "OP", 3: "ED"}
         for ep in eps:
@@ -3393,7 +4656,9 @@ class AnimeManagerWidget(QWidget):
         self.current_pilgrimage_data = None
 
         bgm_id = data.get('bgm_id')
-        if bgm_id:
+        is_anime = data.get("media_kind", "anime") == "anime"
+        self.tabs.setTabVisible(5, bool(bgm_id and is_anime))
+        if bgm_id and is_anime:
             # We don't have a reliable cache for this yet per-item in folders, so we might need to fetch it.
             # But making a request every time we click might be slow.
             # However, if we don't cache it, we must fetch it.
@@ -3402,7 +4667,7 @@ class AnimeManagerWidget(QWidget):
             # For now, fetch it live.
             self.fetch_pilgrimage_for_current(bgm_id)
         else:
-            self.lbl_city.setText("未知/未关联")
+            self.lbl_city.setText("该来源或作品类型不支持巡礼数据")
 
 
     def fetch_pilgrimage_for_current(self, sid):
@@ -3474,46 +4739,318 @@ class AnimeManagerWidget(QWidget):
         raw_name = data.get('name')
         search_query = clean_anime_name(raw_name)
 
-        # Show Advanced Search Dialog instead of simple input
-        dialog = AdvancedSearchDialog(self, search_query)
-        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected_subject:
-            # User picked a subject. Now fetch full details for it.
-            sel = dialog.selected_subject
-            sid = sel.get('id')
-            name = sel.get('name_cn') or sel.get('name')
+        dialog = MultiSourceSearchDialog(
+            self.metadata_manager,
+            self,
+            search_query,
+            data.get("media_kind") or "auto",
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.selected_metadata:
+            return
 
-            self.status_label.setText(f"正在获取元数据: {name}...")
+        selected = dialog.selected_metadata
+        selected_records = dialog.selected_records or [selected]
+        name = selected.title_cn or selected.title
+        source_names = "、".join(record.source for record in selected_records)
+        self.status_label.setText(f"正在从 {source_names} 获取详情: {name}…")
+        from .metadata import MetadataWorker as UnifiedMetadataWorker
+        self.meta_worker = self._track_background_worker(
+            UnifiedMetadataWorker(self.metadata_manager)
+        )
+        self.meta_worker.status_changed.connect(self._show_metadata_source_status)
+        if len(selected_records) > 1:
+            self.meta_worker.details_many_finished.connect(
+                lambda records, selected_items=selected_records: self.on_unified_many_fetched(
+                    item,
+                    records,
+                    selected_items,
+                )
+            )
+            self.meta_worker.get_details_many(
+                selected_records,
+                selected.media_kind,
+            )
+        else:
+            self.meta_worker.details_finished.connect(
+                lambda metadata, selected_record=selected: self.on_unified_meta_fetched(
+                    item,
+                    metadata,
+                    selected_record,
+                )
+            )
+            self.meta_worker.get_details(
+                selected.source,
+                selected.source_id,
+                selected.media_kind,
+            )
 
-            # Use 'fetch_by_id' mode
-            self.meta_worker = MetadataWorker("", mode='fetch_by_id', subject_id=sid)
-            self.meta_worker.finished.connect(lambda result: self.on_meta_fetched(item, result))
-            self.meta_worker.error.connect(lambda err: QMessageBox.warning(self, "获取详情失败", err))
-            self.meta_worker.start()
+    def manage_source_links(self, item):
+        data = item.data(0, Qt.ItemDataRole.UserRole) or {}
+        old_refs = {
+            str(key).casefold(): str(value)
+            for key, value in (data.get("source_refs") or {}).items()
+            if value not in (None, "")
+        }
+        dialog = SourceLinksDialog(
+            old_refs,
+            data.get("primary_source", ""),
+            self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        removed = sorted(set(old_refs) - set(dialog.source_refs))
+        if removed:
+            answer = QMessageBox.question(
+                self,
+                "确认解除关联",
+                "将解除以下来源关联："
+                + "、".join(source.upper() for source in removed)
+                + "。本地已保存的标题、封面和简介不会被删除，是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        display_names = {
+            "bangumi": "Bangumi",
+            "vndb": "VNDB",
+            "ymgal": "Ymgal",
+        }
+        data["source_refs"] = dict(dialog.source_refs)
+        data["bgm_id"] = dialog.source_refs.get("bangumi")
+        primary_key = dialog.primary_source or next(iter(dialog.source_refs), "")
+        data["primary_source"] = display_names.get(primary_key, "")
+        data["metadata_version"] = max(
+            2,
+            int(data.get("metadata_version", 0) or 0),
+        )
+        item.setData(0, Qt.ItemDataRole.UserRole, data)
+        self.save_data()
+        if item.isSelected():
+            self.update_details_panel(data)
+        self.status_label.setText("来源关联已保存")
+
+    def refresh_library_metadata(self):
+        if (
+            hasattr(self, "library_metadata_worker")
+            and isinstance(self.library_metadata_worker, QThread)
+            and self.library_metadata_worker.isRunning()
+        ):
+            QMessageBox.information(self, "正在刷新", "资料库元数据刷新任务仍在运行。")
+            return
+        eligible = [
+            folder
+            for folder in self.folders
+            if build_linked_metadata_records(folder)
+        ]
+        if not eligible:
+            QMessageBox.information(
+                self,
+                "没有可刷新项目",
+                "资料库中尚无已关联 Bangumi、VNDB 或 Ymgal 的作品。",
+            )
+            return
+        mode_text = "本地缓存" if self.metadata_manager.offline_mode else "在线数据源"
+        answer = QMessageBox.question(
+            self,
+            "刷新整个资料库",
+            f"将按已保存的来源关联排队刷新 {len(eligible)} 个作品，"
+            f"当前使用{mode_text}。是否继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        self.btn_refresh_library_metadata.setEnabled(False)
+        self.status_label.setText(f"准备刷新 {len(eligible)} 个作品…")
+        self.library_metadata_worker = self._track_background_worker(
+            LibraryMetadataRefreshWorker(self.metadata_manager, eligible, self)
+        )
+        self.library_metadata_worker.item_ready.connect(
+            self._apply_library_metadata_payload
+        )
+        self.library_metadata_worker.progress_changed.connect(
+            self._on_library_metadata_progress
+        )
+        self.library_metadata_worker.completed.connect(
+            self._on_library_metadata_completed
+        )
+        self.library_metadata_worker.start()
+
+    def _apply_library_metadata_payload(self, path, payload):
+        normalized = os.path.normcase(os.path.normpath(path))
+        for folder in self.folders:
+            if os.path.normcase(os.path.normpath(folder.get("path", ""))) != normalized:
+                continue
+            folder.update(payload)
+            tree_item = self._tree_item_cache.get(normalized.lower())
+            if tree_item is not None:
+                tree_item.setData(0, Qt.ItemDataRole.UserRole, folder)
+                if tree_item.isSelected():
+                    self.update_details_panel(folder)
+            break
+
+    def _on_library_metadata_progress(self, done, total, text):
+        self.status_label.setText(f"{text}（{done}/{total}）")
+
+    def _on_library_metadata_completed(self, updated, failed, cancelled):
+        self.btn_refresh_library_metadata.setEnabled(True)
+        self.save_data()
+        self.refresh_tree()
+        if cancelled:
+            self.status_label.setText(
+                f"资料库刷新已取消：已更新 {updated}，失败或跳过 {failed}"
+            )
+            return
+        self.status_label.setText(
+            f"资料库刷新完成：已更新 {updated}，失败或跳过 {failed}"
+        )
+        QMessageBox.information(
+            self,
+            "资料库刷新完成",
+            f"已更新 {updated} 个作品；失败或无可用详情 {failed} 个。",
+        )
+
+    def refresh_linked_sources(self, item):
+        data = item.data(0, Qt.ItemDataRole.UserRole) or {}
+        source_refs = data.get("source_refs") or {}
+        if len(source_refs) < 2:
+            self.fetch_metadata_for_item(item)
+            return
+
+        records = build_linked_metadata_records(data)
+        if len(records) < 2:
+            self.fetch_metadata_for_item(item)
+            return
+
+        self.status_label.setText(
+            f"正在刷新 {len(records)} 个已关联来源…"
+        )
+        from .metadata import MetadataWorker as UnifiedMetadataWorker
+        self.linked_refresh_worker = self._track_background_worker(
+            UnifiedMetadataWorker(self.metadata_manager)
+        )
+        self.linked_refresh_worker.details_many_finished.connect(
+            lambda details: self.on_unified_many_fetched(item, details, records)
+        )
+        self.linked_refresh_worker.status_changed.connect(
+            self._show_metadata_source_status
+        )
+        self.linked_refresh_worker.get_details_many(
+            records,
+            data.get("media_kind") or "visual_novel",
+        )
+
+    def on_unified_meta_fetched(self, item, metadata, selected_record=None):
+        if metadata and selected_record:
+            metadata = self.metadata_manager.merge_records(
+                [metadata, selected_record],
+                metadata.source,
+            )
+        payload = unified_metadata_to_folder_payload(metadata)
+        self.on_meta_fetched(item, payload)
+
+    @staticmethod
+    def _complete_selected_records(details, selected_records):
+        complete = list(details or [])
+        existing = {
+            (record.source.casefold(), str(record.source_id))
+            for record in complete
+        }
+        for record in selected_records or []:
+            key = (record.source.casefold(), str(record.source_id))
+            if key not in existing:
+                record.field_sources.setdefault("detail_status", "search_only")
+                complete.append(record)
+                existing.add(key)
+        return complete
+
+    def _show_merge_preview(self, records):
+        if not records:
+            return None
+        dialog = MetadataMergePreviewDialog(
+            self.metadata_manager,
+            records,
+            self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return dialog.merged_metadata
+
+    def on_unified_many_fetched(self, item, details, selected_records):
+        records = self._complete_selected_records(details, selected_records)
+        merged = self._show_merge_preview(records)
+        if not merged:
+            self.status_label.setText("已取消多来源合并")
+            return
+        payload = unified_metadata_to_folder_payload(merged)
+        self.on_meta_fetched(item, payload)
+
+    def _show_metadata_source_status(self, status):
+        failures = [
+            f"{name}: {message}"
+            for name, message in (status or {}).items()
+            if "完成" not in str(message)
+        ]
+        if failures:
+            self.status_label.setToolTip("\n".join(failures))
 
     def show_advanced_search(self):
-        # Open Advanced Search with empty keyword
-        dialog = AdvancedSearchDialog(self, "")
-        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected_subject:
-            # Show details in a new dialog
-            sel = dialog.selected_subject
-            # We can use show_relation_details logic or just DetailDialog directly
-            # Let's use DetailDialog
-            sid = sel.get('id')
-            name = sel.get('name_cn') or sel.get('name')
+        dialog = MultiSourceSearchDialog(
+            self.metadata_manager,
+            self,
+            "",
+            "visual_novel",
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.selected_metadata:
+            return
 
-            d_dialog = DetailDialog(self, f"详情: {name}")
-            d_dialog.set_loading_state()
-            d_dialog.show() # Non-blocking if possible? No, dialogs usually exec()
+        selected = dialog.selected_metadata
+        selected_records = dialog.selected_records or [selected]
+        title = selected.title_cn or selected.title
+        detail_dialog = DetailDialog(self, f"详情: {title}")
+        detail_dialog.set_loading_state()
+        from .metadata import MetadataWorker as UnifiedMetadataWorker
+        worker = self._track_background_worker(
+            UnifiedMetadataWorker(self.metadata_manager)
+        )
 
-            # Fetch full details
-            worker = MetadataWorker("", mode='fetch_by_id', subject_id=sid)
-            worker.finished.connect(lambda res: self.show_relation_details(d_dialog, res))
-            worker.error.connect(lambda e: d_dialog.summary_text.setHtml(f"<p style='color:red'>{e}</p>"))
-            worker.start()
+        def show_metadata(metadata):
+            if metadata:
+                metadata = self.metadata_manager.merge_records(
+                    [metadata, selected],
+                    metadata.source,
+                )
+            payload = unified_metadata_to_folder_payload(metadata)
+            if payload:
+                self.show_relation_details(detail_dialog, payload)
+            else:
+                detail_dialog.summary_text.setHtml(
+                    "<p style='color:#d4380d'>在线来源与本地缓存均未返回详情。</p>"
+                )
 
-            # Keep ref
-            self._temp_search_worker = worker
-            d_dialog.exec()
+        def show_many_metadata(details):
+            records = self._complete_selected_records(details, selected_records)
+            merged = self._show_merge_preview(records)
+            if not merged:
+                detail_dialog.reject()
+                return
+            payload = unified_metadata_to_folder_payload(merged)
+            if payload:
+                self.show_relation_details(detail_dialog, payload)
+
+        worker.status_changed.connect(self._show_metadata_source_status)
+        if len(selected_records) > 1:
+            worker.details_many_finished.connect(show_many_metadata)
+            worker.get_details_many(selected_records, selected.media_kind)
+        else:
+            worker.details_finished.connect(show_metadata)
+            worker.get_details(
+                selected.source,
+                selected.source_id,
+                selected.media_kind,
+            )
+        self._temp_search_worker = worker
+        detail_dialog.exec()
 
     def show_relation_details(self, dialog, result):
         # Format result for DetailDialog and save cache

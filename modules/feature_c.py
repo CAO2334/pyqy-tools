@@ -1,33 +1,78 @@
 # modules/feature_c.py
-# 系统监控模块 - 二级菜单结构，按需加载
-import subprocess
-import platform
-import os
-from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-                             QProgressBar, QGridLayout, QScrollArea, QFrame,
-                             QStackedWidget, QListWidget, QListWidgetItem,
-                             QPushButton, QSplitter)
-from PyQt6.QtCore import QTimer, Qt, QRectF
-from PyQt6.QtGui import QFont, QPainter, QColor, QPen, QBrush, QIcon
+"""Responsive local system monitor with background data collection."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import time
+from typing import Any
+
+from PyQt6.QtCore import (
+    QEvent,
+    QObject,
+    QThread,
+    QTimer,
+    Qt,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtGui import QFont
+from PyQt6.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QProgressBar,
+    QScrollArea,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from modules.system_monitor import MonitorSnapshot, SystemMonitorCollector
 
 
 def get_feature():
     return {
-        'name': '系统监控',
-        'icon': 'assets/icons/system_monitor.png',
-        'category': '系统管理',
-        'widget': FeatureCWidget
+        "name": "系统监控",
+        "icon": "assets/icons/system_monitor.png",
+        "category": "系统管理",
+        "widget": FeatureCWidget,
     }
 
 
+def _format_bytes(value: int | float | None, *, per_second: bool = False) -> str:
+    if value is None:
+        return "N/A"
+    amount = max(0.0, float(value))
+    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    unit = units[0]
+    for candidate in units:
+        unit = candidate
+        if amount < 1024.0 or candidate == units[-1]:
+            break
+        amount /= 1024.0
+    precision = 0 if unit == "B" else 1
+    suffix = "/s" if per_second else ""
+    return f"{amount:.{precision}f} {unit}{suffix}"
+
+
+def _format_percent(value: int | float | None) -> str:
+    return "N/A" if value is None else f"{float(value):.1f}%"
+
+
 class MonitorCard(QFrame):
-    """监控信息卡片基类"""
+    """Shared visual container for a monitor section."""
+
     def __init__(self, title: str, parent=None):
         super().__init__(parent)
-        self.setStyleSheet("""
+        self.setStyleSheet(
+            """
             QFrame {
                 background-color: white;
-                border: 1px solid #EAEAEA;
+                border: 1px solid #E2E8F0;
                 border-radius: 12px;
                 padding: 5px;
             }
@@ -35,1058 +80,1069 @@ class MonitorCard(QFrame):
                 border: none;
                 background: transparent;
             }
-        """)
+            """
+        )
         self.card_layout = QVBoxLayout(self)
-        self.card_layout.setContentsMargins(20, 20, 20, 20)
+        self.card_layout.setContentsMargins(20, 18, 20, 18)
         self.card_layout.setSpacing(10)
 
         title_label = QLabel(title)
         title_font = QFont("Microsoft YaHei", 11)
         title_font.setBold(True)
         title_label.setFont(title_font)
-        title_label.setStyleSheet("color: #555; margin-bottom: 5px; border: none;")
+        title_label.setStyleSheet("color: #475569; margin-bottom: 4px;")
         self.card_layout.addWidget(title_label)
 
 
-class RingChart(QWidget):
-    """环形图组件，显示进程内存占用"""
+class ProcessRankingWidget(QWidget):
+    """Reusable non-additive process ranking display."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(160, 160)
-        self.setMaximumSize(180, 180)
-        self.data = []
-        self.total = 0
-        self.colors = [
-            QColor("#667eea"), QColor("#764ba2"), QColor("#f093fb"), QColor("#f5576c"),
-            QColor("#4facfe"), QColor("#00f2fe"), QColor("#43e97b"), QColor("#fa709a"),
-        ]
+        self.rows_layout = QVBoxLayout(self)
+        self.rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.rows_layout.setSpacing(8)
+        self.empty_label = QLabel("暂无可显示的进程数据")
+        self.empty_label.setStyleSheet("color: #94A3B8; padding: 8px 0;")
+        self.rows_layout.addWidget(self.empty_label)
+        self._rows: list[dict[str, Any]] = []
 
-    def set_data(self, processes, total_memory):
-        self.data = []
-        self.total = total_memory
-        for i, (name, mem) in enumerate(processes[:8]):
-            self.data.append((name, mem, self.colors[i % len(self.colors)]))
-        used = sum(mem for _, mem, _ in self.data)
-        other = total_memory - used
-        if other > 0:
-            self.data.append(("其他/可用", other, QColor("#e0e0e0")))
-        self.update()
+    def _create_row(self) -> dict[str, Any]:
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(3)
 
-    def paintEvent(self, event):
-        if not self.data or self.total <= 0:
+        header = QHBoxLayout()
+        name_label = QLabel("")
+        name_label.setStyleSheet("color: #334155; font-size: 12px;")
+        value_label = QLabel("")
+        value_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        value_label.setStyleSheet("color: #64748B; font-size: 12px;")
+        header.addWidget(name_label, stretch=1)
+        header.addWidget(value_label)
+        layout.addLayout(header)
+
+        bar = QProgressBar()
+        bar.setRange(0, 100)
+        bar.setTextVisible(False)
+        bar.setFixedHeight(6)
+        bar.setStyleSheet(
+            """
+            QProgressBar { background: #E2E8F0; border: none; border-radius: 3px; }
+            QProgressBar::chunk { background: #6366F1; border-radius: 3px; }
+            """
+        )
+        layout.addWidget(bar)
+        self.rows_layout.addWidget(container)
+        row = {
+            "container": container,
+            "name": name_label,
+            "value": value_label,
+            "bar": bar,
+        }
+        self._rows.append(row)
+        return row
+
+    def set_entries(
+        self,
+        entries: list[dict[str, Any]] | None,
+        *,
+        denominator: int | float | None = None,
+    ) -> None:
+        values = list(entries or [])[:8]
+        self.empty_label.setVisible(not values)
+        while len(self._rows) < len(values):
+            self._create_row()
+
+        maximum = float(denominator or 0)
+        if maximum <= 0 and values:
+            maximum = max(float(item.get("bytes") or 0) for item in values)
+        maximum = maximum or 1.0
+
+        for index, entry in enumerate(values):
+            row = self._rows[index]
+            row["container"].show()
+            pid = int(entry.get("pid") or 0)
+            name = str(entry.get("name") or f"PID {pid}")
+            label = f"{name}  ·  PID {pid}" if pid else name
+            row["name"].setText(label)
+            byte_value = max(0, int(entry.get("bytes") or 0))
+            row["value"].setText(_format_bytes(byte_value))
+            row["bar"].setValue(
+                max(0, min(100, int(byte_value / maximum * 100.0)))
+            )
+
+        for index in range(len(values), len(self._rows)):
+            self._rows[index]["container"].hide()
+
+
+class SystemMonitorWorker(QObject):
+    """Runs blocking local telemetry calls outside the GUI thread."""
+
+    result_ready = pyqtSignal(object)
+
+    def __init__(self, collector=None):
+        super().__init__()
+        self.collector = collector or SystemMonitorCollector()
+
+    @pyqtSlot(str, int)
+    def collect_page(self, page: str, generation: int) -> None:
+        thread = QThread.currentThread()
+        if thread.isInterruptionRequested():
             return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        side = min(self.width(), self.height())
-        outer_radius = side / 2 - 8
-        inner_radius = outer_radius * 0.6
-        center_x, center_y = self.width() / 2, self.height() / 2
+        started = time.perf_counter()
+        try:
+            result = self.collector.collect(
+                page,
+                should_stop=thread.isInterruptionRequested,
+            )
+            snapshot = MonitorSnapshot(
+                page=page,
+                generation=generation,
+                data=result.data,
+                status=result.status,
+                message=result.message,
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+            )
+        except Exception as exc:
+            snapshot = MonitorSnapshot(
+                page=page,
+                generation=generation,
+                status="error",
+                message=f"采集失败：{exc}",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+            )
 
-        rect = QRectF(center_x - outer_radius, center_y - outer_radius, outer_radius * 2, outer_radius * 2)
-        start_angle = 90 * 16
-
-        for name, value, color in self.data:
-            span_angle = int((value / self.total) * 360 * 16)
-            if span_angle < 1:
-                span_angle = 1
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(color))
-            painter.drawPie(rect, start_angle, -span_angle)
-            start_angle -= span_angle
-
-        inner_rect = QRectF(center_x - inner_radius, center_y - inner_radius, inner_radius * 2, inner_radius * 2)
-        painter.setBrush(QBrush(QColor("white")))
-        painter.drawEllipse(inner_rect)
-
-        painter.setPen(QColor("#333"))
-        font = painter.font()
-        font.setPointSize(9)
-        font.setBold(True)
-        painter.setFont(font)
-        painter.drawText(inner_rect, Qt.AlignmentFlag.AlignCenter, f"{self.total/1024:.1f} GB")
-
-
-class ProcessMemoryLegend(QWidget):
-    """进程内存图例"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.legend_layout = QVBoxLayout(self)
-        self.legend_layout.setContentsMargins(0, 0, 0, 0)
-        self.legend_layout.setSpacing(4)
-        self.colors = ["#667eea", "#764ba2", "#f093fb", "#f5576c", "#4facfe", "#00f2fe", "#43e97b", "#fa709a"]
-        self._rows = []
-        self._stretch_added = False
-
-    def set_data(self, processes):
-        items = processes[:8]
-        needed = len(items)
-
-        while len(self._rows) < needed:
-            i = len(self._rows)
-            row = QHBoxLayout()
-            row.setSpacing(6)
-
-            indicator = QLabel()
-            indicator.setFixedSize(10, 10)
-            row.addWidget(indicator)
-
-            name_label = QLabel("")
-            name_label.setStyleSheet("color: #424242; font-size: 11px; border: none;")
-            row.addWidget(name_label, stretch=1)
-
-            mem_label = QLabel("")
-            mem_label.setStyleSheet("color: #757575; font-size: 11px; border: none;")
-            mem_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-            row.addWidget(mem_label)
-
-            container = QWidget()
-            container.setLayout(row)
-
-            if self._stretch_added:
-                self.legend_layout.insertWidget(self.legend_layout.count() - 1, container)
-            else:
-                self.legend_layout.addWidget(container)
-
-            self._rows.append({
-                "container": container,
-                "indicator": indicator,
-                "name_label": name_label,
-                "mem_label": mem_label,
-                "color": ""
-            })
-
-        if not self._stretch_added:
-            self.legend_layout.addStretch()
-            self._stretch_added = True
-
-        for i, (name, mem) in enumerate(items):
-            row_refs = self._rows[i]
-            container = row_refs["container"]
-            if not container.isVisible():
-                container.show()
-
-            color = self.colors[i % len(self.colors)]
-            if row_refs["color"] != color:
-                row_refs["indicator"].setStyleSheet(
-                    f"background-color: {color}; border-radius: 5px; border: none;"
-                )
-                row_refs["color"] = color
-
-            short_name = name[:12] + "..." if len(name) > 12 else name
-            if row_refs["name_label"].text() != short_name:
-                row_refs["name_label"].setText(short_name)
-
-            mem_text = f"{mem:.0f} MB"
-            if row_refs["mem_label"].text() != mem_text:
-                row_refs["mem_label"].setText(mem_text)
-
-        for i in range(needed, len(self._rows)):
-            self._rows[i]["container"].hide()
+        if not thread.isInterruptionRequested():
+            self.result_ready.emit(snapshot)
 
 
 class FeatureCWidget(QWidget):
-    """系统监控主窗口 - 二级菜单结构"""
-    feature_name = "系统监控"
+    """System monitoring UI. All source access is delegated to one worker."""
 
-    def __init__(self):
+    feature_name = "系统监控"
+    collect_requested = pyqtSignal(str, int)
+
+    def __init__(self, main_window=None, collector=None):
         super().__init__()
-        self.current_page = None
-        self.timer = None
+        self.main_window = main_window
+        self.current_page: str | None = None
         self._is_visible = False
+        self._closed = False
+        self._request_in_flight = False
+        self._generation = 0
         self._page_intervals = {
             "cpu": 2500,
-            "memory": 3000,
-            "gpu": 3000,
-            "disk": 5000,
+            "memory": 5000,
+            "gpu": 3500,
+            "disk": 7000,
             "network": 2000,
         }
-        self._cpu_tick = 0
-        self._memory_tick = 0
-        self._memory_chart_signature = None
-        self._swap_chart_signature = None
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._request_current_page)
+
         self.init_ui()
 
+        self.worker_thread = QThread(self)
+        self.worker = SystemMonitorWorker(collector)
+        self.worker.moveToThread(self.worker_thread)
+        self.collect_requested.connect(self.worker.collect_page)
+        self.worker.result_ready.connect(self._handle_snapshot)
+        self.worker_thread.finished.connect(self.worker.deleteLater)
+        self.worker_thread.start()
+
     def showEvent(self, event):
-        """当widget显示时启动定时器"""
         super().showEvent(event)
+        if self._closed:
+            return
         self._is_visible = True
-        # 如果有当前页面且定时器未运行，重新启动
-        if self.current_page and (self.timer is None or not self.timer.isActive()):
-            self._start_timer_for_page(self.current_page)
+        self._start_timer_for_current_page()
+        self._request_current_page()
 
     def hideEvent(self, event):
-        """当widget隐藏时停止定时器，避免后台CPU占用"""
         super().hideEvent(event)
         self._is_visible = False
-        if self.timer:
-            self.timer.stop()
-            self.timer = None
+        self.timer.stop()
+        self._generation += 1
+
+    def event(self, event):
+        if event.type() == QEvent.Type.DeferredDelete and not self.shutdown():
+            # Keeping the widget alive is safer than deleting a running QThread.
+            return True
+        return super().event(event)
 
     def closeEvent(self, event):
-        """关闭时清理定时器"""
-        if self.timer:
-            self.timer.stop()
-            self.timer = None
+        if not self.shutdown():
+            event.ignore()
+            QTimer.singleShot(150, self.close)
+            return
         super().closeEvent(event)
+
+    def shutdown(self):
+        try:
+            thread_running = self.worker_thread.isRunning()
+        except (AttributeError, RuntimeError):
+            thread_running = False
+        if self._closed and not thread_running:
+            return True
+
+        self._closed = True
+        self._is_visible = False
+        self.timer.stop()
+        self._generation += 1
+        try:
+            self.collect_requested.disconnect(self.worker.collect_page)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+        if thread_running:
+            self.worker_thread.requestInterruption()
+            self.worker_thread.quit()
+            self._set_status_text(
+                "后台采集正在停止，请稍后再次关闭此页面。",
+                "#B45309",
+                "#FFFBEB",
+            )
+            return False
+
+        # MainWindow inspects widget attributes after calling shutdown().
+        # Do not leave a Python wrapper pointing at a QObject deleted by Qt.
+        self.worker = None
+        self._request_in_flight = False
+        return True
+
+    cleanup = shutdown
+
+    def can_close(self):
+        """Only allow the tab owner to delete us after the worker has stopped."""
+
+        return self.shutdown()
 
     def init_ui(self):
         main_layout = QHBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # 左侧菜单
         left_panel = QWidget()
         left_panel.setFixedWidth(200)
-        left_panel.setStyleSheet("""
+        left_panel.setStyleSheet(
+            """
             QWidget {
-                background-color: #f8f9fa;
-                border-right: 1px solid #e0e0e0;
+                background-color: #F8FAFC;
+                border-right: 1px solid #E2E8F0;
             }
-        """)
+            """
+        )
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(0, 20, 0, 20)
         left_layout.setSpacing(5)
 
-        # 标题
         title = QLabel("📊 系统监控")
-        title.setStyleSheet("""
+        title.setStyleSheet(
+            """
             font-size: 18px;
             font-weight: bold;
-            color: #333;
+            color: #1E293B;
             padding: 10px 20px;
-            background: transparent;
             border: none;
-        """)
+            """
+        )
         left_layout.addWidget(title)
 
-        # 菜单列表
         self.menu_list = QListWidget()
-        self.menu_list.setStyleSheet("""
-            QListWidget {
-                background: transparent;
-                border: none;
-                outline: none;
-            }
+        self.menu_list.setStyleSheet(
+            """
+            QListWidget { background: transparent; border: none; outline: none; }
             QListWidget::item {
                 padding: 12px 20px;
-                border-radius: 0;
-                color: #333;
+                color: #334155;
             }
             QListWidget::item:selected {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                    stop:0 #667eea, stop:1 #764ba2);
+                background: qlineargradient(
+                    x1:0, y1:0, x2:1, y2:0,
+                    stop:0 #6366F1, stop:1 #7C3AED
+                );
                 color: white;
             }
-            QListWidget::item:hover:!selected {
-                background-color: #e9ecef;
-            }
-        """)
-
-        # 添加菜单项
-        menu_items = [
+            QListWidget::item:hover:!selected { background-color: #E2E8F0; }
+            """
+        )
+        for text, page_id in [
             ("🖥️ CPU 处理器", "cpu"),
             ("💾 内存", "memory"),
             ("🎮 GPU 显卡", "gpu"),
             ("💽 磁盘存储", "disk"),
             ("🌐 网络", "network"),
-        ]
-
-        for text, page_id in menu_items:
+        ]:
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, page_id)
             self.menu_list.addItem(item)
-
         self.menu_list.currentItemChanged.connect(self.on_menu_changed)
         left_layout.addWidget(self.menu_list)
         left_layout.addStretch()
-
         main_layout.addWidget(left_panel)
 
-        # 右侧内容区
         right_panel = QWidget()
-        right_panel.setStyleSheet("background-color: #f0f2f5;")
+        right_panel.setStyleSheet("background-color: #F1F5F9;")
         right_layout = QVBoxLayout(right_panel)
-        right_layout.setContentsMargins(20, 20, 20, 20)
+        right_layout.setContentsMargins(20, 16, 20, 20)
+        right_layout.setSpacing(10)
 
-        # 内容堆叠
+        self.status_label = QLabel("等待开始采样")
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet(
+            """
+            color: #64748B;
+            background: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 8px;
+            padding: 8px 12px;
+            """
+        )
+        right_layout.addWidget(self.status_label)
+
         self.content_stack = QStackedWidget()
         self.content_stack.setStyleSheet("background: transparent;")
-
-        # 创建占位页面
         self.placeholder_page = self._create_placeholder_page()
         self.content_stack.addWidget(self.placeholder_page)
-
-        # 各个监控页面（延迟创建）
-        self.pages = {}
-
+        self.pages: dict[str, QWidget] = {}
         right_layout.addWidget(self.content_stack)
         main_layout.addWidget(right_panel, stretch=1)
 
-        # 默认选中第一项
         self.menu_list.setCurrentRow(0)
 
-    def _create_placeholder_page(self):
+    @staticmethod
+    def _create_placeholder_page():
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         label = QLabel("请从左侧选择要查看的监控项目")
-        label.setStyleSheet("font-size: 16px; color: #666;")
+        label.setStyleSheet("font-size: 16px; color: #64748B;")
         layout.addWidget(label)
         return page
 
     def on_menu_changed(self, current, previous):
-        if not current:
-            return
+        if current:
+            self._show_page(current.data(Qt.ItemDataRole.UserRole))
 
-        page_id = current.data(Qt.ItemDataRole.UserRole)
-        self._show_page(page_id)
-
-    def _show_page(self, page_id):
-        # 停止当前定时器
-        if self.timer:
-            self.timer.stop()
-            self.timer = None
-
-        # 如果页面不存在，创建它
+    def _show_page(self, page_id: str):
         if page_id not in self.pages:
-            self.pages[page_id] = self._create_page(page_id)
-            self.content_stack.addWidget(self.pages[page_id])
+            page = self._create_page(page_id)
+            self.pages[page_id] = page
+            self.content_stack.addWidget(page)
 
-        # 切换到该页面
-        self.content_stack.setCurrentWidget(self.pages[page_id])
         self.current_page = page_id
+        self._generation += 1
+        self.content_stack.setCurrentWidget(self.pages[page_id])
+        self._start_timer_for_current_page()
+        if self._request_in_flight:
+            self._set_status_text("等待当前采样结束后刷新此页面", "#92400E", "#FFFBEB")
+        else:
+            self._request_current_page()
 
-        # 启动对应的更新定时器
-        self._start_timer_for_page(page_id)
+    def _create_page(self, page_id: str):
+        factories = {
+            "cpu": self._create_cpu_page,
+            "memory": self._create_memory_page,
+            "gpu": self._create_gpu_page,
+            "disk": self._create_disk_page,
+            "network": self._create_network_page,
+        }
+        return factories.get(page_id, QWidget)()
 
-    def _create_page(self, page_id):
-        """延迟创建页面"""
-        if page_id == "cpu":
-            return self._create_cpu_page()
-        elif page_id == "memory":
-            return self._create_memory_page()
-        elif page_id == "gpu":
-            return self._create_gpu_page()
-        elif page_id == "disk":
-            return self._create_disk_page()
-        elif page_id == "network":
-            return self._create_network_page()
-        return QWidget()
+    def _start_timer_for_current_page(self):
+        if not self._is_visible or not self.current_page or self._closed:
+            return
+        self.timer.setInterval(self._page_intervals.get(self.current_page, 3000))
+        if not self.timer.isActive():
+            self.timer.start()
 
-    def _start_timer_for_page(self, page_id):
-        """为当前页面启动更新定时器"""
-        # 只在widget可见时启动定时器
-        if not self._is_visible:
+    @pyqtSlot()
+    def _request_current_page(self):
+        if (
+            self._closed
+            or not self._is_visible
+            or not self.current_page
+            or self._request_in_flight
+            or not self.worker_thread.isRunning()
+        ):
+            return
+        self._request_in_flight = True
+        page_name = {
+            "cpu": "CPU",
+            "memory": "内存",
+            "gpu": "GPU",
+            "disk": "磁盘",
+            "network": "网络",
+        }.get(self.current_page, self.current_page)
+        self._set_status_text(f"正在刷新 {page_name} 数据…", "#1D4ED8", "#EFF6FF")
+        self.collect_requested.emit(self.current_page, self._generation)
+
+    @pyqtSlot(object)
+    def _handle_snapshot(self, snapshot: MonitorSnapshot):
+        self._request_in_flight = False
+        if self._closed:
+            return
+        if (
+            snapshot.generation != self._generation
+            or snapshot.page != self.current_page
+        ):
+            self._request_current_page()
             return
 
-        if self.timer:
-            self.timer.stop()
+        apply_method = getattr(self, f"_apply_{snapshot.page}", None)
+        try:
+            if apply_method:
+                apply_method(snapshot.data)
+        except Exception as exc:
+            snapshot.status = "error"
+            snapshot.message = f"界面更新失败：{exc}"
+        self._update_status(snapshot)
 
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(lambda: self._update_page(page_id))
-        self.timer.start(self._page_intervals.get(page_id, 2500))
-        # 立即更新一次
-        QTimer.singleShot(100, lambda: self._update_page(page_id))
+    def _set_status_text(self, text: str, color: str, background: str):
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet(
+            f"""
+            color: {color};
+            background: {background};
+            border: 1px solid #E2E8F0;
+            border-radius: 8px;
+            padding: 8px 12px;
+            """
+        )
+
+    def _update_status(self, snapshot: MonitorSnapshot):
+        style = {
+            "ok": ("●", "#166534", "#F0FDF4"),
+            "warming": ("◐", "#1D4ED8", "#EFF6FF"),
+            "partial": ("▲", "#92400E", "#FFFBEB"),
+            "unavailable": ("○", "#475569", "#F8FAFC"),
+            "error": ("×", "#B91C1C", "#FEF2F2"),
+        }
+        icon, color, background = style.get(snapshot.status, style["error"])
+        sampled = datetime.fromtimestamp(snapshot.sampled_at).strftime("%H:%M:%S")
+        message = snapshot.message or "更新完成"
+        text = f"{icon} {message} · {sampled} · {snapshot.duration_ms:.0f} ms"
+        self._set_status_text(text, color, background)
 
     @staticmethod
-    def _set_label_if_changed(label, text):
+    def _set_label_if_changed(label: QLabel, text: str):
         if label.text() != text:
             label.setText(text)
 
     @staticmethod
-    def _set_bar_if_changed(bar, value, text_format=None):
-        if bar.value() != value:
-            bar.setValue(value)
+    def _set_bar_if_changed(
+        bar: QProgressBar,
+        value: int | float | None,
+        text_format: str | None = None,
+    ):
+        bounded = 0 if value is None else max(0, min(100, int(value)))
+        if bar.value() != bounded:
+            bar.setValue(bounded)
         if text_format is not None and bar.format() != text_format:
             bar.setFormat(text_format)
 
-    def _update_page(self, page_id):
-        """更新指定页面"""
-        # 不可见时跳过更新
-        if not self._is_visible:
-            return
-
-        try:
-            if page_id == "cpu":
-                self._update_cpu()
-            elif page_id == "memory":
-                self._update_memory()
-            elif page_id == "gpu":
-                self._update_gpu()
-            elif page_id == "disk":
-                self._update_disk()
-            elif page_id == "network":
-                self._update_network()
-        except Exception as e:
-            print(f"Update {page_id} error: {e}")
-
-    # ==================== CPU 页面 ====================
-    def _create_cpu_page(self):
-        import psutil
-
+    @staticmethod
+    def _scroll_page():
         page = QScrollArea()
         page.setWidgetResizable(True)
         page.setFrameShape(QFrame.Shape.NoFrame)
         page.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setSpacing(20)
+        layout.setSpacing(16)
+        page.setWidget(content)
+        return page, content, layout
 
-        # CPU 卡片
+    # CPU
+    def _create_cpu_page(self):
+        page, _, layout = self._scroll_page()
         card = MonitorCard("CPU 处理器")
 
-        # 使用率大数字
         header = QHBoxLayout()
-        self.cpu_usage_label = QLabel("0%")
-        self.cpu_usage_label.setStyleSheet("""
-            font-size: 48px;
-            font-weight: bold;
-            color: #2E7D32;
-        """)
+        self.cpu_usage_label = QLabel("采样中…")
+        self.cpu_usage_label.setStyleSheet(
+            "font-size: 42px; font-weight: bold; color: #15803D;"
+        )
         header.addWidget(self.cpu_usage_label)
-
-        info_layout = QVBoxLayout()
-        info_layout.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.cpu_name_label = QLabel("检测中...")
-        self.cpu_name_label.setStyleSheet("color: #424242; font-size: 14px; font-weight: bold;")
-        self.cpu_freq_label = QLabel("- MHz")
-        self.cpu_freq_label.setStyleSheet("color: #1565C0; font-size: 14px;")
-        info_layout.addWidget(self.cpu_name_label)
-        info_layout.addWidget(self.cpu_freq_label)
-        header.addLayout(info_layout)
-
+        info = QVBoxLayout()
+        info.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.cpu_name_label = QLabel("正在读取处理器型号…")
+        self.cpu_name_label.setStyleSheet(
+            "color: #334155; font-size: 14px; font-weight: bold;"
+        )
+        self.cpu_freq_label = QLabel("频率: N/A")
+        self.cpu_freq_label.setStyleSheet("color: #1D4ED8; font-size: 13px;")
+        info.addWidget(self.cpu_name_label)
+        info.addWidget(self.cpu_freq_label)
+        header.addLayout(info)
         card.card_layout.addLayout(header)
 
-        # 进度条
         self.cpu_progress = QProgressBar()
         self.cpu_progress.setRange(0, 100)
         self.cpu_progress.setTextVisible(False)
         self.cpu_progress.setFixedHeight(10)
-        self.cpu_progress.setStyleSheet("""
-            QProgressBar { border: none; background-color: #E8F5E9; border-radius: 5px; }
-            QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #66BB6A, stop:1 #43A047); border-radius: 5px; }
-        """)
+        self.cpu_progress.setStyleSheet(
+            """
+            QProgressBar { border: none; background: #DCFCE7; border-radius: 5px; }
+            QProgressBar::chunk { background: #22C55E; border-radius: 5px; }
+            """
+        )
         card.card_layout.addWidget(self.cpu_progress)
 
-        # 核心数
-        cpu_count = psutil.cpu_count(logical=False) or 0
-        logical_count = psutil.cpu_count(logical=True) or 0
-        core_label = QLabel(f"核心数: {logical_count} (逻辑) / {cpu_count} (物理)")
-        core_label.setStyleSheet("color: #757575; font-size: 13px; margin-top: 10px;")
-        card.card_layout.addWidget(core_label)
+        self.cpu_core_label = QLabel("核心数: 读取中…")
+        self.cpu_core_label.setStyleSheet("color: #64748B; font-size: 13px;")
+        card.card_layout.addWidget(self.cpu_core_label)
 
-        # 核心使用率
-        cores_widget = QWidget()
-        self.cores_grid = QGridLayout(cores_widget)
-        self.cores_grid.setSpacing(3)
+        self.cores_widget = QWidget()
+        self.cores_grid = QGridLayout(self.cores_widget)
+        self.cores_grid.setSpacing(4)
+        self.core_bars: list[QProgressBar] = []
+        card.card_layout.addWidget(self.cores_widget)
+        layout.addWidget(card)
+        layout.addStretch()
+        return page
+
+    def _ensure_core_bars(self, count: int):
+        if len(self.core_bars) == count:
+            return
+        while self.cores_grid.count():
+            item = self.cores_grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
         self.core_bars = []
-        cols = 8
-        for i in range(logical_count):
+        for index in range(count):
             bar = QProgressBar()
             bar.setRange(0, 100)
             bar.setTextVisible(False)
-            bar.setFixedHeight(6)
-            bar.setStyleSheet("QProgressBar { background: #E0E0E0; border: none; border-radius: 3px; } QProgressBar::chunk { background: #4CAF50; border-radius: 3px; }")
+            bar.setFixedHeight(7)
+            bar.setToolTip(f"逻辑处理器 {index + 1}")
+            bar.setStyleSheet(
+                """
+                QProgressBar { background: #E2E8F0; border: none; border-radius: 3px; }
+                QProgressBar::chunk { background: #22C55E; border-radius: 3px; }
+                """
+            )
             self.core_bars.append(bar)
-            self.cores_grid.addWidget(bar, i // cols, i % cols)
-        card.card_layout.addWidget(cores_widget)
+            self.cores_grid.addWidget(bar, index // 8, index % 8)
 
-        layout.addWidget(card)
-        layout.addStretch()
+    def _apply_cpu(self, data: dict[str, Any]):
+        usage = data.get("usage_percent")
+        self._set_label_if_changed(
+            self.cpu_usage_label,
+            "采样中…" if usage is None else _format_percent(usage),
+        )
+        self._set_bar_if_changed(self.cpu_progress, usage)
+        self._set_label_if_changed(
+            self.cpu_name_label,
+            str(data.get("name") or "处理器型号不可用"),
+        )
+        frequency = data.get("frequency_mhz")
+        frequency_text = (
+            "频率: N/A"
+            if frequency is None
+            else f"系统报告频率: {float(frequency):.0f} MHz"
+        )
+        self._set_label_if_changed(self.cpu_freq_label, frequency_text)
+        logical = int(data.get("logical_count") or 0)
+        physical = int(data.get("physical_count") or 0)
+        self._set_label_if_changed(
+            self.cpu_core_label,
+            f"核心数: {logical} 逻辑 / {physical} 物理",
+        )
+        per_cpu = list(data.get("per_cpu_percent") or [])
+        self._ensure_core_bars(logical)
+        for index, bar in enumerate(self.core_bars):
+            self._set_bar_if_changed(
+                bar,
+                per_cpu[index] if index < len(per_cpu) else None,
+            )
 
-        page.setWidget(content)
-        return page
-
-    def _update_cpu(self):
-        import psutil
-        self._cpu_tick += 1
-        # 总使用率
-        usage = psutil.cpu_percent(interval=None)
-        usage_text = f"{usage:.1f}%"
-        self._set_label_if_changed(self.cpu_usage_label, usage_text)
-        self._set_bar_if_changed(self.cpu_progress, int(usage))
-
-        # 频率按较低频率采样，减少系统调用
-        if self._cpu_tick % 2 == 1:
-            try:
-                freq = psutil.cpu_freq()
-                if freq:
-                    self._set_label_if_changed(self.cpu_freq_label, f"{freq.current:.0f} MHz")
-            except Exception:
-                pass
-
-        # CPU名称（只获取一次）
-        if self.cpu_name_label.text() == "检测中...":
-            try:
-                cmd = "wmic cpu get Name /value"
-                result = subprocess.run(cmd, capture_output=True, text=True, shell=True, timeout=2)
-                if result.returncode == 0:
-                    for line in result.stdout.splitlines():
-                        if "Name=" in line:
-                            self.cpu_name_label.setText(line.split("=")[1].strip())
-                            break
-            except:
-                self.cpu_name_label.setText(platform.processor())
-
-        # 核心使用率
-        if self._cpu_tick % 2 == 0:
-            try:
-                per_cpu = psutil.cpu_percent(interval=None, percpu=True)
-                for i, pct in enumerate(per_cpu):
-                    if i < len(self.core_bars):
-                        self._set_bar_if_changed(self.core_bars[i], int(pct))
-            except Exception:
-                pass
-
-    # ==================== 内存 页面 ====================
+    # Memory
     def _create_memory_page(self):
-        page = QScrollArea()
-        page.setWidgetResizable(True)
-        page.setFrameShape(QFrame.Shape.NoFrame)
-        page.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        page, _, layout = self._scroll_page()
 
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setSpacing(20)
-
-        # 物理内存卡片
-        card = MonitorCard("物理内存 (RAM)")
-
-        header = QHBoxLayout()
-        self.mem_usage_label = QLabel("0%")
-        self.mem_usage_label.setStyleSheet("font-size: 48px; font-weight: bold; color: #1565C0;")
-        header.addWidget(self.mem_usage_label)
-        header.addStretch()
-        card.card_layout.addLayout(header)
-
+        ram_card = MonitorCard("物理内存 RAM")
+        ram_header = QHBoxLayout()
+        self.mem_usage_label = QLabel("N/A")
+        self.mem_usage_label.setStyleSheet(
+            "font-size: 42px; font-weight: bold; color: #1D4ED8;"
+        )
+        ram_header.addWidget(self.mem_usage_label)
+        ram_header.addStretch()
+        ram_card.card_layout.addLayout(ram_header)
         self.mem_progress = QProgressBar()
         self.mem_progress.setRange(0, 100)
         self.mem_progress.setTextVisible(False)
         self.mem_progress.setFixedHeight(10)
-        self.mem_progress.setStyleSheet("""
-            QProgressBar { border: none; background-color: #E3F2FD; border-radius: 5px; }
-            QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #42A5F5, stop:1 #1E88E5); border-radius: 5px; }
-        """)
-        card.card_layout.addWidget(self.mem_progress)
+        self.mem_progress.setStyleSheet(
+            """
+            QProgressBar { border: none; background: #DBEAFE; border-radius: 5px; }
+            QProgressBar::chunk { background: #3B82F6; border-radius: 5px; }
+            """
+        )
+        ram_card.card_layout.addWidget(self.mem_progress)
+        self.mem_details_label = QLabel("等待采样…")
+        self.mem_details_label.setStyleSheet("color: #334155; font-size: 13px;")
+        ram_card.card_layout.addWidget(self.mem_details_label)
+        layout.addWidget(ram_card)
 
-        self.mem_details_label = QLabel("计算中...")
-        self.mem_details_label.setStyleSheet("color: #424242; font-size: 14px; font-weight: bold; margin-top: 10px;")
-        card.card_layout.addWidget(self.mem_details_label)
+        commit_card = MonitorCard("系统提交内存")
+        self.commit_progress = QProgressBar()
+        self.commit_progress.setRange(0, 100)
+        self.commit_progress.setTextVisible(True)
+        self.commit_progress.setFixedHeight(18)
+        self.commit_progress.setStyleSheet(
+            """
+            QProgressBar {
+                border: none; background: #F3E8FF; border-radius: 4px;
+                text-align: center;
+            }
+            QProgressBar::chunk { background: #A855F7; border-radius: 4px; }
+            """
+        )
+        commit_card.card_layout.addWidget(self.commit_progress)
+        self.commit_details_label = QLabel("等待采样…")
+        self.commit_details_label.setStyleSheet("color: #334155; font-size: 13px;")
+        commit_card.card_layout.addWidget(self.commit_details_label)
+        commit_hint = QLabel(
+            "Windows GetPerformanceInfo：已提交页 / 当前提交上限，不等同于页面文件占用。"
+        )
+        commit_hint.setWordWrap(True)
+        commit_hint.setStyleSheet("color: #64748B; font-size: 11px;")
+        commit_card.card_layout.addWidget(commit_hint)
+        layout.addWidget(commit_card)
 
-        layout.addWidget(card)
+        pagefile_card = MonitorCard("页面文件")
+        self.pagefile_progress = QProgressBar()
+        self.pagefile_progress.setRange(0, 100)
+        self.pagefile_progress.setTextVisible(True)
+        self.pagefile_progress.setFixedHeight(18)
+        self.pagefile_progress.setStyleSheet(
+            """
+            QProgressBar {
+                border: none; background: #FEF3C7; border-radius: 4px;
+                text-align: center;
+            }
+            QProgressBar::chunk { background: #F59E0B; border-radius: 4px; }
+            """
+        )
+        pagefile_card.card_layout.addWidget(self.pagefile_progress)
+        self.pagefile_details_label = QLabel("等待采样…")
+        self.pagefile_details_label.setWordWrap(True)
+        self.pagefile_details_label.setStyleSheet("color: #334155; font-size: 13px;")
+        pagefile_card.card_layout.addWidget(self.pagefile_details_label)
+        layout.addWidget(pagefile_card)
 
-        # 虚拟内存卡片
-        swap_card = MonitorCard("虚拟内存 (Swap/Pagefile)")
-        self.swap_progress = QProgressBar()
-        self.swap_progress.setRange(0, 100)
-        self.swap_progress.setTextVisible(False)
-        self.swap_progress.setFixedHeight(8)
-        self.swap_progress.setStyleSheet("""
-            QProgressBar { border: none; background-color: #E3F2FD; border-radius: 4px; }
-            QProgressBar::chunk { background: #90CAF9; border-radius: 4px; }
-        """)
-        swap_card.card_layout.addWidget(self.swap_progress)
+        working_card = MonitorCard("进程工作集排行 TOP 8")
+        working_hint = QLabel("工作集包含共享页，只用于排行，不将各进程相加为总内存。")
+        working_hint.setWordWrap(True)
+        working_hint.setStyleSheet("color: #64748B; font-size: 11px;")
+        working_card.card_layout.addWidget(working_hint)
+        self.working_set_ranking = ProcessRankingWidget()
+        working_card.card_layout.addWidget(self.working_set_ranking)
+        layout.addWidget(working_card)
 
-        self.swap_details_label = QLabel("计算中...")
-        self.swap_details_label.setStyleSheet("color: #424242; font-size: 13px; margin-top: 5px;")
-        swap_card.card_layout.addWidget(self.swap_details_label)
-
-        swap_hint = QLabel("按进程显示虚拟内存占用 TOP 8（Windows 优先 private bytes）")
-        swap_hint.setStyleSheet("color: #78909C; font-size: 12px;")
-        swap_card.card_layout.addWidget(swap_hint)
-
-        swap_chart_layout = QHBoxLayout()
-        swap_chart_layout.setSpacing(15)
-        self.swap_proc_ring_chart = RingChart()
-        swap_chart_layout.addWidget(self.swap_proc_ring_chart)
-
-        self.swap_proc_legend = ProcessMemoryLegend()
-        self.swap_proc_legend.setMinimumWidth(140)
-        swap_chart_layout.addWidget(self.swap_proc_legend, stretch=1)
-        swap_card.card_layout.addLayout(swap_chart_layout)
-
-        layout.addWidget(swap_card)
-
-        # 进程内存占用卡片（环形图）
-        proc_card = MonitorCard("📊 进程内存占用 TOP 8 (> 500MB)")
-
-        chart_layout = QHBoxLayout()
-        chart_layout.setSpacing(15)
-
-        self.memory_ring_chart = RingChart()
-        chart_layout.addWidget(self.memory_ring_chart)
-
-        self.memory_legend = ProcessMemoryLegend()
-        self.memory_legend.setMinimumWidth(140)
-        chart_layout.addWidget(self.memory_legend, stretch=1)
-
-        proc_card.card_layout.addLayout(chart_layout)
-        layout.addWidget(proc_card)
-
+        private_card = MonitorCard("进程专用提交量排行 TOP 8")
+        private_hint = QLabel("专用提交量是进程 Commit Charge，不代表实际驻留在页面文件中的字节。")
+        private_hint.setWordWrap(True)
+        private_hint.setStyleSheet("color: #64748B; font-size: 11px;")
+        private_card.card_layout.addWidget(private_hint)
+        self.private_commit_ranking = ProcessRankingWidget()
+        private_card.card_layout.addWidget(self.private_commit_ranking)
+        layout.addWidget(private_card)
         layout.addStretch()
-
-        page.setWidget(content)
         return page
 
-    def _update_memory(self):
-        import psutil
-        import ctypes
-        self._memory_tick += 1
-        swap_total_mb = 0.0
+    def _apply_memory(self, data: dict[str, Any]):
+        ram = data.get("ram") or {}
+        ram_percent = ram.get("percent")
+        self._set_label_if_changed(self.mem_usage_label, _format_percent(ram_percent))
+        self._set_bar_if_changed(self.mem_progress, ram_percent)
+        self._set_label_if_changed(
+            self.mem_details_label,
+            (
+                f"已使用 {_format_bytes(ram.get('used'))} / "
+                f"总计 {_format_bytes(ram.get('total'))} · "
+                f"可用 {_format_bytes(ram.get('available'))}"
+            ),
+        )
 
-        # 物理内存
-        try:
-            mem = psutil.virtual_memory()
-            self._set_label_if_changed(self.mem_usage_label, f"{mem.percent:.1f}%")
-            self._set_bar_if_changed(self.mem_progress, int(mem.percent))
-
-            used_gb = mem.used / (1024**3)
-            total_gb = mem.total / (1024**3)
-            self._set_label_if_changed(
-                self.mem_details_label,
-                f"已使用: {used_gb:.1f} GB / 总计: {total_gb:.1f} GB"
+        commit = data.get("commit") or {}
+        commit_percent = commit.get("percent")
+        self._set_bar_if_changed(
+            self.commit_progress,
+            commit_percent,
+            _format_percent(commit_percent),
+        )
+        if commit.get("used") is None or commit.get("limit") is None:
+            commit_text = "系统提交内存数据不可用"
+        else:
+            commit_text = (
+                f"已提交 {_format_bytes(commit.get('used'))} / "
+                f"上限 {_format_bytes(commit.get('limit'))}"
             )
-        except Exception as e:
-            print(f"Memory update error: {e}")
+        self._set_label_if_changed(self.commit_details_label, commit_text)
 
-        # 虚拟内存 - 使用 Windows API 作为备用
-        try:
-            swap = psutil.swap_memory()
-            if swap.total > 0:
-                self._set_bar_if_changed(self.swap_progress, int(swap.percent))
-                used_gb = swap.used / (1024**3)
-                total_gb = swap.total / (1024**3)
-                swap_total_mb = swap.total / (1024 * 1024)
-                self._set_label_if_changed(
-                    self.swap_details_label,
-                    f"已使用: {used_gb:.1f} GB / 总计: {total_gb:.1f} GB"
-                )
-            else:
-                raise Exception("Swap total is 0")
-        except:
-            # 使用 Windows API 获取提交内存信息
-            try:
-                class MEMORYSTATUSEX(ctypes.Structure):
-                    _fields_ = [
-                        ("dwLength", ctypes.c_ulong),
-                        ("dwMemoryLoad", ctypes.c_ulong),
-                        ("ullTotalPhys", ctypes.c_ulonglong),
-                        ("ullAvailPhys", ctypes.c_ulonglong),
-                        ("ullTotalPageFile", ctypes.c_ulonglong),
-                        ("ullAvailPageFile", ctypes.c_ulonglong),
-                        ("ullTotalVirtual", ctypes.c_ulonglong),
-                        ("ullAvailVirtual", ctypes.c_ulonglong),
-                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                    ]
-
-                stat = MEMORYSTATUSEX()
-                stat.dwLength = ctypes.sizeof(stat)
-                ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
-
-                total_commit = stat.ullTotalPageFile
-                avail_commit = stat.ullAvailPageFile
-                used_commit = total_commit - avail_commit
-
-                if total_commit > 0:
-                    pct = (used_commit / total_commit) * 100
-                    self._set_bar_if_changed(self.swap_progress, int(pct))
-                    swap_total_mb = total_commit / (1024 * 1024)
-                    self._set_label_if_changed(
-                        self.swap_details_label,
-                        f"提交内存: {used_commit/(1024**3):.1f} GB / {total_commit/(1024**3):.1f} GB"
-                    )
-                else:
-                    self._set_label_if_changed(self.swap_details_label, "虚拟内存信息不可用")
-            except Exception as e:
-                self._set_label_if_changed(self.swap_details_label, "虚拟内存信息不可用")
-
-        # 进程扫描频率再降一档，避免高开销 process_iter
-        if self._memory_tick % 3 == 0:
-            try:
-                self._update_process_memory_chart()
-            except Exception as e:
-                print(f"Process memory chart error: {e}")
-        if self._swap_chart_signature is None or self._memory_tick % 6 == 0:
-            try:
-                self._update_swap_process_chart(swap_total_mb)
-            except Exception as e:
-                print(f"Swap process chart error: {e}")
-
-    def _update_process_memory_chart(self):
-        """更新进程内存环形图"""
-        import psutil
-
-        processes = []
-        for proc in psutil.process_iter(['name', 'memory_info']):
-            try:
-                mem_info = proc.info.get('memory_info')
-                if mem_info:
-                    mem_mb = mem_info.rss / (1024 * 1024)
-                    if mem_mb > 500:  # 只显示 > 500MB 的进程
-                        name = proc.info.get('name', 'Unknown')
-                        processes.append((name, mem_mb))
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                pass
-
-        processes.sort(key=lambda x: x[1], reverse=True)
-        top_processes = processes[:8]
-
-        memory = psutil.virtual_memory()
-        total_mb = memory.total / (1024 * 1024)
-
-        signature = (
-            round(total_mb, 0),
-            tuple((name, round(mem_mb, 0)) for name, mem_mb in top_processes),
+        pagefile = data.get("pagefile") or {}
+        pagefile_percent = pagefile.get("percent")
+        self._set_bar_if_changed(
+            self.pagefile_progress,
+            pagefile_percent,
+            _format_percent(pagefile_percent),
         )
-        if signature == self._memory_chart_signature:
-            return
-        self._memory_chart_signature = signature
+        if pagefile.get("status") == "ok":
+            pagefile_text = (
+                f"已使用 {_format_bytes(pagefile.get('used'))} / "
+                f"总计 {_format_bytes(pagefile.get('total'))} · "
+                f"可用 {_format_bytes(pagefile.get('free'))}"
+            )
+            if pagefile.get("source") == "windows-ntapi":
+                pagefile_text += " · Windows 原生数据源"
+            elif pagefile.get("source") == "windows-cim":
+                pagefile_text += " · Windows CIM 备用数据源"
+        else:
+            pagefile_text = str(pagefile.get("message") or "页面文件数据不可用")
+        self._set_label_if_changed(self.pagefile_details_label, pagefile_text)
 
-        if hasattr(self, 'memory_ring_chart') and hasattr(self, 'memory_legend'):
-            self.memory_ring_chart.set_data(top_processes, total_mb)
-            self.memory_legend.set_data(top_processes)
-
-    def _update_swap_process_chart(self, swap_total_mb):
-        """更新虚拟内存进程环形图（Windows 优先 private bytes，其他平台回退 vms）"""
-        import psutil
-
-        processes = []
-        for proc in psutil.process_iter(['name', 'memory_info']):
-            try:
-                mem_info = proc.info.get('memory_info')
-                if not mem_info:
-                    continue
-                vm_bytes = getattr(mem_info, 'private', 0) or getattr(mem_info, 'vms', 0)
-                if vm_bytes <= 0:
-                    continue
-                vm_mb = vm_bytes / (1024 * 1024)
-                if vm_mb < 200:
-                    continue
-                name = proc.info.get('name', 'Unknown')
-                processes.append((name, vm_mb))
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                pass
-
-        processes.sort(key=lambda x: x[1], reverse=True)
-        top_processes = processes[:8]
-        if swap_total_mb <= 0:
-            swap_total_mb = sum(x[1] for x in top_processes) * 1.2 if top_processes else 1.0
-
-        signature = (
-            round(swap_total_mb, 0),
-            tuple((name, round(mem_mb, 0)) for name, mem_mb in top_processes),
+        self.working_set_ranking.set_entries(
+            data.get("top_working_set"),
+            denominator=ram.get("total"),
         )
-        if signature == self._swap_chart_signature:
-            return
-        self._swap_chart_signature = signature
+        self.private_commit_ranking.set_entries(
+            data.get("top_private_commit"),
+            denominator=commit.get("limit"),
+        )
 
-        if hasattr(self, 'swap_proc_ring_chart') and hasattr(self, 'swap_proc_legend'):
-            self.swap_proc_ring_chart.set_data(top_processes, swap_total_mb)
-            self.swap_proc_legend.set_data(top_processes)
-
-    # ==================== GPU 页面 ====================
+    # GPU
     def _create_gpu_page(self):
-        page = QScrollArea()
-        page.setWidgetResizable(True)
-        page.setFrameShape(QFrame.Shape.NoFrame)
-        page.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setSpacing(20)
-
-        card = MonitorCard("GPU 显卡")
-
-        header = QHBoxLayout()
-        self.gpu_usage_label = QLabel("0%")
-        self.gpu_usage_label.setStyleSheet("font-size: 48px; font-weight: bold; color: #7B1FA2;")
-        header.addWidget(self.gpu_usage_label)
-
-        info_layout = QVBoxLayout()
-        info_layout.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.gpu_name_label = QLabel("检测中...")
-        self.gpu_name_label.setStyleSheet("color: #424242; font-size: 14px; font-weight: bold;")
-        self.gpu_temp_label = QLabel("--°C")
-        self.gpu_temp_label.setStyleSheet("color: #E65100; font-size: 16px; font-weight: bold;")
-        info_layout.addWidget(self.gpu_name_label)
-        info_layout.addWidget(self.gpu_temp_label)
-        header.addLayout(info_layout)
-
-        card.card_layout.addLayout(header)
-
-        self.gpu_progress = QProgressBar()
-        self.gpu_progress.setRange(0, 100)
-        self.gpu_progress.setTextVisible(False)
-        self.gpu_progress.setFixedHeight(10)
-        self.gpu_progress.setStyleSheet("""
-            QProgressBar { border: none; background-color: #F3E5F5; border-radius: 5px; }
-            QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #AB47BC, stop:1 #8E24AA); border-radius: 5px; }
-        """)
-        card.card_layout.addWidget(self.gpu_progress)
-
-        # VRAM
-        vram_layout = QHBoxLayout()
-        vram_layout.addWidget(QLabel("显存 VRAM:"))
-        self.gpu_vram_label = QLabel("0 / 0 MB")
-        self.gpu_vram_label.setStyleSheet("color: #424242; font-size: 13px;")
-        vram_layout.addStretch()
-        vram_layout.addWidget(self.gpu_vram_label)
-        card.card_layout.addLayout(vram_layout)
-
-        self.gpu_vram_progress = QProgressBar()
-        self.gpu_vram_progress.setRange(0, 100)
-        self.gpu_vram_progress.setTextVisible(False)
-        self.gpu_vram_progress.setFixedHeight(6)
-        self.gpu_vram_progress.setStyleSheet("""
-            QProgressBar { border: none; background-color: #ECEFF1; border-radius: 3px; }
-            QProgressBar::chunk { background-color: #7E57C2; border-radius: 3px; }
-        """)
-        card.card_layout.addWidget(self.gpu_vram_progress)
-
-        layout.addWidget(card)
-        layout.addStretch()
-
-        page.setWidget(content)
+        page, _, self.gpu_layout = self._scroll_page()
+        self.gpu_cards: dict[str, dict[str, Any]] = {}
+        self._gpu_signature = None
+        self.gpu_empty_label = QLabel("等待 GPU 数据…")
+        self.gpu_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.gpu_empty_label.setStyleSheet(
+            "color: #64748B; font-size: 14px; padding: 30px;"
+        )
+        self.gpu_layout.addWidget(self.gpu_empty_label)
+        self.gpu_layout.addStretch()
         return page
 
-    def _update_gpu(self):
-        try:
-            cmd = [
-                'nvidia-smi',
-                '--query-gpu=temperature.gpu,utilization.gpu,memory.total,memory.used,name',
-                '--format=csv,noheader,nounits'
-            ]
-            startupinfo = None
-            if hasattr(subprocess, 'STARTUPINFO'):
-                startupinfo = subprocess.STARTUPINFO()
-                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    @staticmethod
+    def _gpu_key(gpu: dict[str, Any], index: int) -> str:
+        return str(gpu.get("uuid") or f"{gpu.get('index', index)}:{gpu.get('name', '')}")
 
-            result = subprocess.run(
-                cmd, capture_output=True, text=True,
-                startupinfo=startupinfo,
-                creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0,
-                timeout=2
+    def _rebuild_gpu_cards(self, gpus: list[dict[str, Any]]):
+        while self.gpu_layout.count():
+            item = self.gpu_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self.gpu_cards = {}
+
+        if not gpus:
+            self.gpu_empty_label = QLabel("没有检测到可显示的 GPU")
+            self.gpu_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.gpu_empty_label.setStyleSheet(
+                "color: #64748B; font-size: 14px; padding: 30px;"
             )
+            self.gpu_layout.addWidget(self.gpu_empty_label)
+            self.gpu_layout.addStretch()
+            return
 
-            if result.returncode == 0:
-                output = result.stdout.strip()
-                if output:
-                    parts = [x.strip() for x in output.split(',')]
-                    if len(parts) >= 5:
-                        temp, util, mem_total, mem_used, name = parts[0], parts[1], parts[2], parts[3], parts[4]
+        for index, gpu in enumerate(gpus):
+            key = self._gpu_key(gpu, index)
+            card = MonitorCard(str(gpu.get("name") or f"GPU {index}"))
+            header = QHBoxLayout()
+            usage_label = QLabel("N/A")
+            usage_label.setStyleSheet(
+                "font-size: 38px; font-weight: bold; color: #7E22CE;"
+            )
+            temperature_label = QLabel("-- °C")
+            temperature_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+            temperature_label.setStyleSheet(
+                "color: #C2410C; font-size: 16px; font-weight: bold;"
+            )
+            header.addWidget(usage_label)
+            header.addStretch()
+            header.addWidget(temperature_label)
+            card.card_layout.addLayout(header)
 
-                        self.gpu_usage_label.setText(f"{util}%")
-                        self.gpu_progress.setValue(int(util) if util.isdigit() else 0)
-                        self.gpu_temp_label.setText(f"{temp}°C")
-                        self.gpu_name_label.setText(name)
+            usage_bar = QProgressBar()
+            usage_bar.setRange(0, 100)
+            usage_bar.setTextVisible(False)
+            usage_bar.setFixedHeight(9)
+            usage_bar.setStyleSheet(
+                """
+                QProgressBar { border: none; background: #F3E8FF; border-radius: 4px; }
+                QProgressBar::chunk { background: #A855F7; border-radius: 4px; }
+                """
+            )
+            card.card_layout.addWidget(usage_bar)
 
-                        self.gpu_vram_label.setText(f"{mem_used} / {mem_total} MB")
-                        if mem_total.isdigit() and float(mem_total) > 0:
-                            pct = (float(mem_used) / float(mem_total)) * 100
-                            self.gpu_vram_progress.setValue(int(pct))
-        except subprocess.TimeoutExpired:
-            pass
-        except Exception as e:
-            if self.gpu_name_label.text() == "检测中...":
-                self.gpu_name_label.setText("GPU 信息不可用")
-                self.gpu_usage_label.setText("N/A")
+            memory_label = QLabel("显存: N/A")
+            memory_label.setStyleSheet("color: #334155; font-size: 13px;")
+            card.card_layout.addWidget(memory_label)
+            memory_bar = QProgressBar()
+            memory_bar.setRange(0, 100)
+            memory_bar.setTextVisible(False)
+            memory_bar.setFixedHeight(7)
+            memory_bar.setStyleSheet(
+                """
+                QProgressBar { border: none; background: #E2E8F0; border-radius: 3px; }
+                QProgressBar::chunk { background: #8B5CF6; border-radius: 3px; }
+                """
+            )
+            card.card_layout.addWidget(memory_bar)
 
-    # ==================== 磁盘 页面 ====================
+            source_label = QLabel("")
+            source_label.setWordWrap(True)
+            source_label.setStyleSheet("color: #64748B; font-size: 11px;")
+            card.card_layout.addWidget(source_label)
+            self.gpu_layout.addWidget(card)
+            self.gpu_cards[key] = {
+                "card": card,
+                "usage_label": usage_label,
+                "usage_bar": usage_bar,
+                "temperature_label": temperature_label,
+                "memory_label": memory_label,
+                "memory_bar": memory_bar,
+                "source_label": source_label,
+            }
+        self.gpu_layout.addStretch()
+
+    def _apply_gpu(self, data: dict[str, Any]):
+        gpus = list(data.get("gpus") or [])
+        signature = tuple(
+            (self._gpu_key(gpu, index), gpu.get("name"))
+            for index, gpu in enumerate(gpus)
+        )
+        if signature != self._gpu_signature:
+            self._gpu_signature = signature
+            self._rebuild_gpu_cards(gpus)
+
+        for index, gpu in enumerate(gpus):
+            refs = self.gpu_cards.get(self._gpu_key(gpu, index))
+            if not refs:
+                continue
+            utilization = gpu.get("utilization_percent")
+            temperature = gpu.get("temperature_c")
+            total_mib = gpu.get("memory_total_mib")
+            used_mib = gpu.get("memory_used_mib")
+            memory_percent = gpu.get("memory_percent")
+
+            self._set_label_if_changed(
+                refs["usage_label"],
+                _format_percent(utilization),
+            )
+            self._set_bar_if_changed(refs["usage_bar"], utilization)
+            self._set_label_if_changed(
+                refs["temperature_label"],
+                "-- °C" if temperature is None else f"{float(temperature):.0f} °C",
+            )
+            if total_mib is None or used_mib is None:
+                memory_text = "显存: N/A"
+            else:
+                memory_text = (
+                    f"显存: {float(used_mib):.0f} / "
+                    f"{float(total_mib):.0f} MiB"
+                )
+            self._set_label_if_changed(refs["memory_label"], memory_text)
+            self._set_bar_if_changed(refs["memory_bar"], memory_percent)
+
+            source = str(gpu.get("source") or "unknown")
+            driver = str(gpu.get("driver_version") or "").strip()
+            source_text = (
+                "nvidia-smi 实时指标"
+                if source == "nvidia-smi"
+                else "WMI 基础信息；此设备暂无实时利用率、温度和显存指标"
+            )
+            if driver:
+                source_text += f" · 驱动 {driver}"
+            self._set_label_if_changed(refs["source_label"], source_text)
+
+    # Disk
     def _create_disk_page(self):
-        page = QScrollArea()
-        page.setWidgetResizable(True)
-        page.setFrameShape(QFrame.Shape.NoFrame)
-        page.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-
-        content = QWidget()
-        self.disk_layout = QVBoxLayout(content)
-        self.disk_layout.setSpacing(15)
-        self.disk_cards = {}
-        self._disk_layout_has_stretch = False
-
-        page.setWidget(content)
+        page, _, self.disk_layout = self._scroll_page()
+        self.disk_cards: dict[str, dict[str, Any]] = {}
+        self._disk_signature = None
+        self.disk_layout.addStretch()
         return page
 
-    def _rebuild_disk_cards(self, disk_entries):
+    def _rebuild_disk_cards(self, disks: list[dict[str, Any]]):
         while self.disk_layout.count():
             item = self.disk_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
-
         self.disk_cards = {}
-        self._disk_layout_has_stretch = False
 
-        for mountpoint, device, _ in disk_entries:
+        if not disks:
+            empty = QLabel("没有可访问的磁盘分区")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setStyleSheet("color: #64748B; padding: 30px;")
+            self.disk_layout.addWidget(empty)
+            self.disk_layout.addStretch()
+            return
+
+        for disk in disks:
+            mountpoint = str(disk.get("mountpoint") or "")
+            device = str(disk.get("device") or mountpoint)
             card = MonitorCard(f"💽 {device}")
-
+            type_label = QLabel("")
+            type_label.setStyleSheet("color: #64748B; font-size: 11px;")
+            card.card_layout.addWidget(type_label)
             info_label = QLabel("")
-            info_label.setStyleSheet("color: #424242; font-size: 13px;")
+            info_label.setStyleSheet("color: #334155; font-size: 13px;")
             card.card_layout.addWidget(info_label)
-
             bar = QProgressBar()
             bar.setRange(0, 100)
             bar.setTextVisible(True)
             bar.setFixedHeight(20)
-            bar.setStyleSheet("""
-                QProgressBar { border: none; background-color: #ECEFF1; border-radius: 4px; text-align: center; }
-                QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #42A5F5, stop:1 #1976D2); border-radius: 4px; }
-            """)
-            card.card_layout.addWidget(bar)
-
-            self.disk_layout.addWidget(card)
-            self.disk_cards[mountpoint] = {"info_label": info_label, "bar": bar}
-
-        self.disk_layout.addStretch()
-        self._disk_layout_has_stretch = True
-
-    def _update_disk(self):
-        import psutil
-        partitions = psutil.disk_partitions()
-        disk_entries = []
-
-        for part in partitions:
-            try:
-                usage = psutil.disk_usage(part.mountpoint)
-            except Exception:
-                continue
-            disk_entries.append((part.mountpoint, part.device, usage))
-
-        mountpoints = {entry[0] for entry in disk_entries}
-        if set(self.disk_cards.keys()) != mountpoints:
-            self._rebuild_disk_cards(disk_entries)
-
-        for mountpoint, _, usage in disk_entries:
-            card_refs = self.disk_cards.get(mountpoint)
-            if not card_refs:
-                continue
-            pct = usage.percent
-            total_gb = usage.total / (1024**3)
-            used_gb = usage.used / (1024**3)
-            free_gb = usage.free / (1024**3)
-            self._set_label_if_changed(
-                card_refs["info_label"],
-                f"已使用: {used_gb:.1f} GB / 总计: {total_gb:.1f} GB (剩余: {free_gb:.1f} GB)"
+            bar.setStyleSheet(
+                """
+                QProgressBar {
+                    border: none; background: #E2E8F0; border-radius: 4px;
+                    text-align: center;
+                }
+                QProgressBar::chunk { background: #3B82F6; border-radius: 4px; }
+                """
             )
-            self._set_bar_if_changed(card_refs["bar"], int(pct), f"{pct:.1f}%")
+            card.card_layout.addWidget(bar)
+            self.disk_layout.addWidget(card)
+            self.disk_cards[mountpoint] = {
+                "type_label": type_label,
+                "info_label": info_label,
+                "bar": bar,
+            }
+        self.disk_layout.addStretch()
 
-    # ==================== 网络 页面 ====================
+    def _apply_disk(self, data: dict[str, Any]):
+        disks = list(data.get("disks") or [])
+        signature = tuple(
+            (
+                disk.get("mountpoint"),
+                disk.get("device"),
+                disk.get("fstype"),
+            )
+            for disk in disks
+        )
+        if signature != self._disk_signature:
+            self._disk_signature = signature
+            self._rebuild_disk_cards(disks)
+
+        for disk in disks:
+            refs = self.disk_cards.get(str(disk.get("mountpoint") or ""))
+            if not refs:
+                continue
+            self._set_label_if_changed(
+                refs["type_label"],
+                (
+                    f"挂载点 {disk.get('mountpoint') or 'N/A'} · "
+                    f"文件系统 {disk.get('fstype') or '未知'}"
+                ),
+            )
+            self._set_label_if_changed(
+                refs["info_label"],
+                (
+                    f"已使用 {_format_bytes(disk.get('used'))} / "
+                    f"总计 {_format_bytes(disk.get('total'))} · "
+                    f"剩余 {_format_bytes(disk.get('free'))}"
+                ),
+            )
+            percent = disk.get("percent")
+            self._set_bar_if_changed(
+                refs["bar"],
+                percent,
+                _format_percent(percent),
+            )
+
+    # Network
     def _create_network_page(self):
-        import psutil
-        import time
-
-        self.last_net_io = psutil.net_io_counters()
-        self.last_net_time = time.time()
-        page = QScrollArea()
-        page.setWidgetResizable(True)
-        page.setFrameShape(QFrame.Shape.NoFrame)
-        page.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setSpacing(20)
-
+        page, _, layout = self._scroll_page()
         card = MonitorCard("网络流量")
 
-        # 上传
         up_layout = QHBoxLayout()
         up_icon = QLabel("↑")
-        up_icon.setStyleSheet("color: #E65100; font-size: 20px; font-weight: bold;")
-        up_label = QLabel("上传")
-        up_label.setStyleSheet("color: #616161; font-size: 14px;")
-        self.net_upload_label = QLabel("0 KB/s")
-        self.net_upload_label.setStyleSheet("font-size: 18px; font-weight: bold; color: #E65100;")
-        self.net_upload_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        up_icon.setStyleSheet(
+            "color: #C2410C; font-size: 20px; font-weight: bold;"
+        )
         up_layout.addWidget(up_icon)
-        up_layout.addWidget(up_label)
+        up_layout.addWidget(QLabel("上传"))
         up_layout.addStretch()
+        self.net_upload_label = QLabel("采样中…")
+        self.net_upload_label.setStyleSheet(
+            "font-size: 18px; font-weight: bold; color: #C2410C;"
+        )
         up_layout.addWidget(self.net_upload_label)
         card.card_layout.addLayout(up_layout)
 
-        # 下载
         down_layout = QHBoxLayout()
         down_icon = QLabel("↓")
-        down_icon.setStyleSheet("color: #2E7D32; font-size: 20px; font-weight: bold;")
-        down_label = QLabel("下载")
-        down_label.setStyleSheet("color: #616161; font-size: 14px;")
-        self.net_download_label = QLabel("0 KB/s")
-        self.net_download_label.setStyleSheet("font-size: 18px; font-weight: bold; color: #2E7D32;")
-        self.net_download_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        down_icon.setStyleSheet(
+            "color: #15803D; font-size: 20px; font-weight: bold;"
+        )
         down_layout.addWidget(down_icon)
-        down_layout.addWidget(down_label)
+        down_layout.addWidget(QLabel("下载"))
         down_layout.addStretch()
+        self.net_download_label = QLabel("采样中…")
+        self.net_download_label.setStyleSheet(
+            "font-size: 18px; font-weight: bold; color: #15803D;"
+        )
         down_layout.addWidget(self.net_download_label)
         card.card_layout.addLayout(down_layout)
 
-        # 分割线
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setStyleSheet("background-color: #E0E0E0;")
-        card.card_layout.addWidget(line)
+        divider = QFrame()
+        divider.setFrameShape(QFrame.Shape.HLine)
+        divider.setStyleSheet("background: #E2E8F0;")
+        card.card_layout.addWidget(divider)
 
-        # 总流量
-        self.net_total_label = QLabel("总流量: 计算中...")
-        self.net_total_label.setStyleSheet("color: #757575; font-size: 13px;")
+        self.net_total_label = QLabel("自系统启动累计: 等待采样…")
         self.net_total_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.net_total_label.setStyleSheet("color: #64748B; font-size: 13px;")
         card.card_layout.addWidget(self.net_total_label)
+        self.net_interfaces_label = QLabel("活动接口: 读取中…")
+        self.net_interfaces_label.setWordWrap(True)
+        self.net_interfaces_label.setStyleSheet("color: #64748B; font-size: 12px;")
+        card.card_layout.addWidget(self.net_interfaces_label)
 
         layout.addWidget(card)
         layout.addStretch()
-
-        page.setWidget(content)
         return page
 
-    def _update_network(self):
-        import psutil
-        import time  # [新增]
-        try:
-            current = psutil.net_io_counters()
-            current_time = time.time()  # [新增] 获取当前时间
-
-            # [新增] 确保有上一次的时间记录
-            if not hasattr(self, 'last_net_time'):
-                self.last_net_time = current_time
-                self.last_net_io = current
-                return
-
-            # [新增] 计算真实的时间间隔
-            dt = current_time - self.last_net_time
-
-            # [新增] 逻辑修正：
-            # 如果时间间隔太小(刚启动) 或 太大(切换页面导致暂停)，则只更新基准，不计算速度
-            # 这里的 3.0 是基于定时器 2.0秒 设置的缓冲
-            if dt < 0.1 or dt > 3.0:
-                self.last_net_io = current
-                self.last_net_time = current_time
-                return
-
-            # 计算速度 (使用真实时间差 dt，而不是硬编码的 2)
-            sent_speed = (current.bytes_sent - self.last_net_io.bytes_sent) / dt
-            recv_speed = (current.bytes_recv - self.last_net_io.bytes_recv) / dt
-
-            self.last_net_io = current
-            self.last_net_time = current_time  # [新增] 更新时间戳
-
-
-            # 格式化速度
-            def fmt_speed(bps):
-                if bps >= 1024 * 1024:
-                    return f"{bps / (1024*1024):.1f} MB/s"
-                elif bps >= 1024:
-                    return f"{bps / 1024:.1f} KB/s"
-                else:
-                    return f"{bps:.0f} B/s"
-
-            self.net_upload_label.setText(fmt_speed(sent_speed))
-            self.net_download_label.setText(fmt_speed(recv_speed))
-
-            # 总流量
-            total_sent_gb = current.bytes_sent / (1024**3)
-            total_recv_gb = current.bytes_recv / (1024**3)
-            self.net_total_label.setText(f"总发送: {total_sent_gb:.2f} GB | 总接收: {total_recv_gb:.2f} GB")
-        except Exception as e:
-            print(f"Network update error: {e}")
-
+    def _apply_network(self, data: dict[str, Any]):
+        upload = data.get("upload_bytes_per_sec")
+        download = data.get("download_bytes_per_sec")
+        self._set_label_if_changed(
+            self.net_upload_label,
+            "采样中…" if upload is None else _format_bytes(upload, per_second=True),
+        )
+        self._set_label_if_changed(
+            self.net_download_label,
+            "采样中…"
+            if download is None
+            else _format_bytes(download, per_second=True),
+        )
+        self._set_label_if_changed(
+            self.net_total_label,
+            (
+                f"自系统启动累计: 发送 {_format_bytes(data.get('total_sent'))} · "
+                f"接收 {_format_bytes(data.get('total_received'))}"
+            ),
+        )
+        active_interfaces = []
+        for item in data.get("interfaces") or []:
+            if not item.get("is_up"):
+                continue
+            speed = int(item.get("speed_mbps") or 0)
+            speed_text = f" ({speed} Mbps)" if speed > 0 else ""
+            active_interfaces.append(f"{item.get('name')}{speed_text}")
+        self._set_label_if_changed(
+            self.net_interfaces_label,
+            (
+                "活动接口: " + "、".join(active_interfaces)
+                if active_interfaces
+                else "活动接口: 未检测到已连接接口"
+            ),
+        )

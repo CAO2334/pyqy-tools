@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Optional, List
+from typing import Any, Dict, Optional, List
 from datetime import datetime
 
 
@@ -28,6 +28,11 @@ class GameCharacter:
     sex: Optional[str] = None  # Sex: 男/女/双性
     age: Optional[str] = None  # Age as string
     birthday: Optional[str] = None  # Birthday string (e.g., "3月14日")
+    aliases: List[str] = field(default_factory=list)
+    source_refs: Dict[str, str] = field(default_factory=dict)
+    waist: Optional[str] = None
+    hips: Optional[str] = None
+    cup: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -50,7 +55,12 @@ class GameCharacter:
             "traits": self.traits,
             "sex": self.sex,
             "age": self.age,
-            "birthday": self.birthday
+            "birthday": self.birthday,
+            "aliases": self.aliases,
+            "source_refs": self.source_refs,
+            "waist": self.waist,
+            "hips": self.hips,
+            "cup": self.cup,
         }
 
     @staticmethod
@@ -75,7 +85,15 @@ class GameCharacter:
             traits=data.get("traits"),
             sex=data.get("sex"),
             age=data.get("age"),
-            birthday=data.get("birthday")
+            birthday=data.get("birthday"),
+            aliases=list(data.get("aliases") or []),
+            source_refs={
+                str(key): str(value)
+                for key, value in (data.get("source_refs") or {}).items()
+            },
+            waist=data.get("waist"),
+            hips=data.get("hips"),
+            cup=data.get("cup"),
         )
 
     def get_birthday_str(self) -> Optional[str]:
@@ -140,6 +158,37 @@ class GameMetadata:
     title_cn: Optional[str] = None
     characters: List[GameCharacter] = field(default_factory=list)
     tags: List[str] = field(default_factory=list)  # Translated tags
+    media_kind: str = "visual_novel"
+    aliases: List[str] = field(default_factory=list)
+    source_refs: Dict[str, str] = field(default_factory=dict)
+    titles: List[Dict[str, Any]] = field(default_factory=list)
+    developers: List[str] = field(default_factory=list)
+    platforms: List[str] = field(default_factory=list)
+    languages: List[str] = field(default_factory=list)
+    scores: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    staff: List[Dict[str, Any]] = field(default_factory=list)
+    episodes: List[Dict[str, Any]] = field(default_factory=list)
+    relations: List[Dict[str, Any]] = field(default_factory=list)
+    external_urls: List[Dict[str, str]] = field(default_factory=list)
+    content_flags: Dict[str, Any] = field(default_factory=dict)
+    field_sources: Dict[str, str] = field(default_factory=dict)
+    fetched_at: Optional[str] = None
+    schema_version: int = 2
+    match_score: float = 0.0
+
+    def __post_init__(self):
+        self.source = str(self.source or "")
+        self.source_id = str(self.source_id or "")
+        if not self.source_refs and self.source and self.source_id:
+            self.source_refs = {self.source.lower(): self.source_id}
+        if not self.developers and self.developer:
+            self.developers = [part.strip() for part in self.developer.split(",") if part.strip()]
+        if not self.titles:
+            self.titles = [{"text": self.title, "lang": "original"}] if self.title else []
+            if self.title_cn and self.title_cn != self.title:
+                self.titles.append({"text": self.title_cn, "lang": "zh"})
+        if not self.fetched_at:
+            self.fetched_at = datetime.now().astimezone().isoformat(timespec="seconds")
 
     def to_dict(self) -> dict:
         return {
@@ -153,7 +202,24 @@ class GameMetadata:
             "score": self.score,
             "title_cn": self.title_cn,
             "characters": [c.to_dict() for c in self.characters],
-            "tags": self.tags
+            "tags": self.tags,
+            "media_kind": self.media_kind,
+            "aliases": self.aliases,
+            "source_refs": self.source_refs,
+            "titles": self.titles,
+            "developers": self.developers,
+            "platforms": self.platforms,
+            "languages": self.languages,
+            "scores": self.scores,
+            "staff": self.staff,
+            "episodes": self.episodes,
+            "relations": self.relations,
+            "external_urls": self.external_urls,
+            "content_flags": self.content_flags,
+            "field_sources": self.field_sources,
+            "fetched_at": self.fetched_at,
+            "schema_version": self.schema_version,
+            "match_score": self.match_score,
         }
 
     @staticmethod
@@ -173,5 +239,25 @@ class GameMetadata:
             score=data.get("score", 0.0),
             title_cn=data.get("title_cn"),
             characters=characters,
-            tags=data.get("tags", [])
+            tags=data.get("tags", []),
+            media_kind=data.get("media_kind", "visual_novel"),
+            aliases=list(data.get("aliases") or []),
+            source_refs={
+                str(key): str(value)
+                for key, value in (data.get("source_refs") or {}).items()
+            },
+            titles=list(data.get("titles") or []),
+            developers=list(data.get("developers") or []),
+            platforms=list(data.get("platforms") or []),
+            languages=list(data.get("languages") or []),
+            scores=dict(data.get("scores") or {}),
+            staff=list(data.get("staff") or []),
+            episodes=list(data.get("episodes") or []),
+            relations=list(data.get("relations") or []),
+            external_urls=list(data.get("external_urls") or []),
+            content_flags=dict(data.get("content_flags") or {}),
+            field_sources=dict(data.get("field_sources") or {}),
+            fetched_at=data.get("fetched_at"),
+            schema_version=int(data.get("schema_version", 2) or 2),
+            match_score=float(data.get("match_score", 0.0) or 0.0),
         )
