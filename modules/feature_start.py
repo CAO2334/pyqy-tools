@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QStackedWidget,
+    QApplication,
     QStyle,
     QVBoxLayout,
     QWidget,
@@ -35,6 +36,7 @@ from .metadata.favicon_provider import (
     favicon_cache_is_fresh,
     fetch_favicon_png,
 )
+from .shell_gateway import ShellGateway
 
 
 CONFIG_VERSION = 2
@@ -712,10 +714,53 @@ class FeatureStartWidget(QWidget):
         
         app_data = item.data(Qt.ItemDataRole.UserRole)
         menu = QMenu()
+        open_folder_action = QAction("打开所在文件夹", self)
+        open_folder_action.triggered.connect(lambda: self.open_app_folder(app_data))
+        menu.addAction(open_folder_action)
+        menu.addSeparator()
         remove_action = QAction("移除", self)
         remove_action.triggered.connect(lambda: self.remove_app(app_data))
         menu.addAction(remove_action)
         menu.exec(self.app_list.mapToGlobal(pos))
+
+    def open_app_folder(self, app_data):
+        """在文件管理器中打开启动项所在目录。"""
+        if not isinstance(app_data, dict):
+            return False
+
+        raw_path = normalize_local_path(app_data.get("path", ""))
+        if not raw_path:
+            self.update_status("启动项路径为空。", error=True)
+            return False
+
+        target_path = raw_path
+        if not os.path.exists(target_path):
+            # 默认启动项（如 notepad.exe）可能只保存命令名，解析为系统
+            # 可执行文件的绝对路径后再确定其所在目录。
+            target_path = self._get_system_exe_path(raw_path) or raw_path
+        target_path = normalize_local_path(target_path)
+        if not target_path or not os.path.exists(target_path):
+            message = f"找不到启动项，无法打开所在文件夹：\n{raw_path}"
+            self.update_status(message, error=True)
+            QMessageBox.warning(self, "打开失败", message)
+            return False
+
+        folder_path = target_path if os.path.isdir(target_path) else os.path.dirname(target_path)
+        if not folder_path or not os.path.isdir(folder_path):
+            message = f"找不到所在文件夹：\n{folder_path or target_path}"
+            self.update_status(message, error=True)
+            QMessageBox.warning(self, "打开失败", message)
+            return False
+
+        if not ShellGateway.open_folder(folder_path):
+            QApplication.clipboard().setText(folder_path)
+            message = "Explorer 暂时不可用，所在文件夹路径已复制到剪贴板。"
+            self.update_status(message, error=True)
+            QMessageBox.warning(self, "打开失败", f"{message}\n\n{folder_path}")
+            return False
+
+        self.update_status(f"已打开所在文件夹：{folder_path}")
+        return True
 
     def launch_from_list(self, item):
         data = item.data(Qt.ItemDataRole.UserRole)

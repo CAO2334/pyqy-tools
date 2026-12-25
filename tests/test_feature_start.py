@@ -237,6 +237,24 @@ class FeatureStartPureTests(unittest.TestCase):
             cwd=os.path.dirname(os.path.abspath(script)),
         )
 
+    def test_open_app_folder_uses_launcher_directory(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            executable = os.path.join(tmpdir, "tool.exe")
+            Path(executable).touch()
+            owner = types.SimpleNamespace(
+                _get_system_exe_path=lambda _name: None,
+                update_status=lambda *_args, **_kwargs: None,
+            )
+            with mock.patch.object(
+                feature_start.ShellGateway, "open_folder", return_value=True
+            ) as open_folder:
+                result = feature_start.FeatureStartWidget.open_app_folder(
+                    owner, {"name": "Tool", "path": executable}
+                )
+
+        self.assertTrue(result)
+        open_folder.assert_called_once_with(os.path.abspath(tmpdir))
+
     def test_launch_app_runs_ps1_via_powershell(self):
         powershell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
 try:
     from PyQt6.QtWidgets import QApplication
 
+    import modules.feature_b as feature_b
     from modules.feature_b import FeatureBWidget
 except ImportError:
     QApplication = None
@@ -54,6 +55,21 @@ class FeatureBFilterPanelTests(unittest.TestCase):
 
         self.assertGreater(self.widget.main_layout.stretch(table_index), 0)
         self.assertGreaterEqual(self.widget.result_table.minimumHeight(), 260)
+
+    def test_video_mode_hides_redundant_filters_and_keeps_audio_mode(self):
+        self.assertEqual(self.widget.mode_combo.currentData(), feature_b.MODE_VIDEO)
+        self.assertEqual(self.widget.bitrate_spin.value(), 4000)
+        self.assertTrue(self.widget.bitrate_spin.isEnabled())
+
+        self.assertTrue(self.widget.advanced_filter_layout.itemAt(0).widget().isHidden())
+        self.assertTrue(self.widget.modified_days_spin.isHidden())
+        self.assertTrue(self.widget.target_bitrate_spin.isHidden())
+        self.assertTrue(self.widget.size_spin.isHidden())
+        self.assertTrue(self.widget.filter_mode_combo.isHidden())
+        self.assertFalse(self.widget.preset_combo.isVisible())
+        self.assertGreaterEqual(
+            self.widget.mode_combo.findData(feature_b.MODE_AUDIO_FLAC), 0
+        )
 
 
 if __name__ == "__main__":

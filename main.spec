@@ -11,6 +11,16 @@ _spec_file = globals().get("__file__", os.path.join(os.getcwd(), "main.spec"))
 SPEC_DIR = os.path.abspath(os.path.dirname(_spec_file))
 PROJECT_ROOT = SPEC_DIR
 
+# Fail early when the selected build interpreter cannot import the GUI runtime.
+# PyInstaller otherwise continues with a broken executable and only reports
+# ``No module named 'PyQt6'`` after the user launches it.
+try:
+    import PyQt6  # noqa: F401
+except ImportError as exc:
+    raise RuntimeError(
+        "PyQt6 is required to build this application; use the project's GUI-enabled Python environment."
+    ) from exc
+
 # 处理 torch/OpenMP 在构建分析阶段的重复加载冲突（libiomp5md.dll）
 # 注意：这是兼容性兜底方案，优先保证可构建。
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")

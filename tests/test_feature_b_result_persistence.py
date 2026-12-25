@@ -216,6 +216,55 @@ class FeatureBResultPersistenceTests(unittest.TestCase):
         self.assertTrue(feature_b.matches_video_filters(50, 15000, 100, 10000, feature_b.FILTER_METRIC_ONLY))
         self.assertFalse(feature_b.matches_video_filters(50, 15000, 100, 10000, feature_b.FILTER_SIZE_ONLY))
 
+    def test_video_mode_is_fixed_to_bitrate_over_4000_even_for_dropped_files(self):
+        worker = feature_b.Worker()
+        candidate = {
+            "name": "movie.mp4",
+            "path": os.path.join("D:\\", "media", "movie.mp4"),
+            "size_mb": 10,
+            "mtime": 1,
+        }
+        high_rate = worker._row_from_analysis(
+            candidate,
+            feature_b.MODE_VIDEO,
+            feature_b.FLAC_MODE_FAST,
+            4000,
+            1,
+            feature_b.FILTER_OR,
+            {"value2": 4001, "duration": 10},
+            {"min_duration": 99999},
+            force_include=True,
+        )
+        low_rate = worker._row_from_analysis(
+            candidate,
+            feature_b.MODE_VIDEO,
+            feature_b.FLAC_MODE_FAST,
+            4000,
+            1,
+            feature_b.FILTER_OR,
+            {"value2": 4000, "duration": 10},
+            {},
+            force_include=True,
+        )
+
+        self.assertIsNotNone(high_rate)
+        self.assertIsNone(low_rate)
+        self.assertIsNone(high_rate["value3"])
+        self.assertIsNone(high_rate["savings"])
+
+    def test_ffprobe_parser_uses_stream_duration_and_fallback_file_size(self):
+        metadata = feature_b.parse_ffprobe_metadata(
+            json.dumps({
+                "format": {},
+                "streams": [{"codec_type": "video", "duration": "8"}],
+            }),
+            fallback_size_bytes=8_000_000,
+        )
+
+        self.assertIsNotNone(metadata)
+        self.assertEqual(8000, metadata["value2"])
+        self.assertEqual(8.0, metadata["duration"])
+
     def test_stop_task_cancels_and_kills_active_processes(self):
         class FakeProcess:
             def __init__(self):

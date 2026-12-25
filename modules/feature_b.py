@@ -22,7 +22,7 @@ from .shell_gateway import ShellGateway
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                              QLineEdit, QFileDialog, QTableView,
                              QSpinBox, QHeaderView, QFrame, QMessageBox, QAbstractItemView,
-                             QComboBox, QProgressBar, QDoubleSpinBox, QDialog,
+                             QComboBox, QProgressBar, QDoubleSpinBox, QDialog, QCheckBox,
                              QFormLayout, QTextEdit,
                              QMenu, QApplication)
 from PyQt6.QtCore import (QObject, QThread, pyqtSignal, Qt, pyqtSlot, QMimeData, QUrl,
@@ -67,9 +67,350 @@ SIMILAR_VIDEO_ANALYSIS_MODE = "similar_video_v2"
 DEFAULT_VIDEO_WORKERS = 4
 DEFAULT_FLAC_SAMPLE_WORKERS = 2
 DEFAULT_FLAC_EXACT_WORKERS = 1
+VIDEO_QUICK_BITRATE_THRESHOLD = 4000
 FEATURE_B_LAST_RESULTS_KEY = "feature_b_last_results"
 FEATURE_B_RESULT_SNAPSHOT_VERSION = 3
 FEATURE_B_ANALYSIS_CACHE_FILE = os.path.join(CACHE_DIR, "feature_b_analysis_cache.sqlite3")
+FEATURE_B_DRAG_ALIAS_KEY = "feature_b_drag_alias"
+ALIAS_DIR_NAME = "_ff_alias"
+FF_ALIAS_MAP_FILE = os.path.join(os.path.dirname(CACHE_DIR), "ff_alias_map.json")
+FF_OUTPUT_WATCH_INTERVAL_MS = 30000
+FF_OUTPUT_DURATION_TOLERANCE_RATIO = 0.001
+FF_OUTPUT_DURATION_TOLERANCE_MIN = 1.0
+
+
+def build_alias_filename(full_path):
+    """为拖给格式工厂的硬链接生成纯 ASCII 文件名，优先使用文件名末尾的 [视频ID]。"""
+    base = os.path.basename(full_path)
+    stem, ext = os.path.splitext(base)
+    if not re.fullmatch(r"\.[A-Za-z0-9]{1,8}", ext or ""):
+        ext = ""
+    match = re.search(r"\[([A-Za-z0-9_-]{3,64})\]\s*$", stem)
+    if match:
+        return f"ff_{match.group(1)}{ext}"
+    digest = hashlib.sha1(
+        os.path.normcase(os.path.abspath(full_path)).encode("utf-8")
+    ).hexdigest()[:12]
+    return f"ff_{digest}{ext}"
+
+
+def ensure_alias_hardlink(full_path, alias_dir=None):
+    """在源文件同卷创建或复用纯 ASCII 的硬链接别名，删除别名不会影响原文件。"""
+    source = os.path.abspath(full_path)
+    directory = alias_dir or os.path.join(os.path.dirname(source), ALIAS_DIR_NAME)
+    os.makedirs(directory, exist_ok=True)
+    base = build_alias_filename(source)
+    stem, ext = os.path.splitext(base)
+    for index in range(100):
+        name = base if index == 0 else f"{stem}_{index}{ext}"
+        candidate = os.path.join(directory, name)
+        try:
+            os.link(source, candidate)
+            return candidate
+        except FileExistsError:
+            try:
+                if os.path.samefile(source, candidate):
+                    return candidate
+            except OSError:
+                pass
+            continue
+    raise OSError(f"无法为 {os.path.basename(source)} 生成唯一的别名")
+
+
+def load_alias_registry():
+    try:
+        with open(FF_ALIAS_MAP_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_alias_registry(registry):
+    directory = os.path.dirname(FF_ALIAS_MAP_FILE)
+    os.makedirs(directory, exist_ok=True)
+    temp_path = FF_ALIAS_MAP_FILE + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as handle:
+        json.dump(registry, handle, ensure_ascii=False, indent=2)
+    os.replace(temp_path, FF_ALIAS_MAP_FILE)
+
+
+def register_alias_mapping(alias_path, original_path):
+    registry = load_alias_registry()
+    alias_key = os.path.normpath(alias_path)
+    registry[alias_key] = {
+        "original": os.path.normpath(original_path),
+        "alias_stem": os.path.splitext(os.path.basename(alias_key))[0],
+    }
+    _save_alias_registry(registry)
+
+
+def register_existing_aliases(root):
+    """给已有的 _ff_alias 硬链接补登记映射，返回新增条数。"""
+    if not root or not os.path.isdir(root):
+        return 0
+    registry = load_alias_registry()
+    added = 0
+    for dirpath, dirnames, filenames in os.walk(os.path.abspath(root)):
+        alias_children = [d for d in dirnames if d.lower() == ALIAS_DIR_NAME]
+        dirnames[:] = [d for d in dirnames if d.lower() != ALIAS_DIR_NAME]
+        if not alias_children:
+            continue
+        originals_by_id = {}
+        for filename in filenames:
+            match = re.search(
+                r"\[([A-Za-z0-9_-]{3,64})\]\s*$",
+                os.path.splitext(filename)[0],
+            )
+            if match:
+                originals_by_id.setdefault(match.group(1), os.path.join(dirpath, filename))
+        if not originals_by_id:
+            continue
+        for child in alias_children:
+            alias_dir = os.path.join(dirpath, child)
+            try:
+                alias_names = os.listdir(alias_dir)
+            except OSError:
+                continue
+            for name in alias_names:
+                if not name.lower().startswith("ff_"):
+                    continue
+                alias_stem = os.path.splitext(name)[0]
+                original = originals_by_id.get(alias_stem[3:])
+                if not original:
+                    continue
+                alias_path = os.path.join(alias_dir, name)
+                alias_key = os.path.normpath(alias_path)
+                if alias_key in registry or not os.path.isfile(alias_path):
+                    continue
+                try:
+                    if not os.path.samefile(alias_path, original):
+                        continue
+                except OSError:
+                    continue
+                registry[alias_key] = {
+                    "original": os.path.normpath(original),
+                    "alias_stem": alias_stem,
+                }
+                added += 1
+    if added:
+        _save_alias_registry(registry)
+    return added
+
+
+def find_alias_paths_for_original(original_path):
+    """找出某个原视频对应的所有别名（映射表 + _ff_alias 里同 inode 的硬链接）。"""
+    original_abs = os.path.abspath(original_path)
+    original_key = os.path.normcase(os.path.normpath(original_abs))
+    found = []
+    for alias_path, info in load_alias_registry().items():
+        if not isinstance(info, dict):
+            continue
+        stored = info.get("original")
+        if stored and os.path.normcase(os.path.normpath(stored)) == original_key:
+            found.append(alias_path)
+    alias_dir = os.path.join(os.path.dirname(original_abs), ALIAS_DIR_NAME)
+    if os.path.isdir(alias_dir):
+        try:
+            names = os.listdir(alias_dir)
+        except OSError:
+            names = []
+        for name in names:
+            if not name.lower().startswith("ff_"):
+                continue
+            candidate = os.path.join(alias_dir, name)
+            try:
+                if os.path.isfile(candidate) and os.path.samefile(candidate, original_abs):
+                    found.append(candidate)
+            except OSError:
+                continue
+    result = []
+    seen = set()
+    for path in found:
+        key = os.path.normcase(os.path.normpath(path))
+        if key not in seen:
+            seen.add(key)
+            result.append(path)
+    return result
+
+
+def remove_alias_paths(alias_paths):
+    """删除别名硬链接并同步清掉映射表条目，返回实际删掉的别名数。"""
+    if not alias_paths:
+        return 0
+    registry = load_alias_registry()
+    removed = 0
+    changed = False
+    for alias_path in alias_paths:
+        key = os.path.normpath(alias_path)
+        try:
+            if os.path.exists(key):
+                os.remove(key)
+                removed += 1
+        except OSError:
+            logger.warning("删除别名失败: %s", key, exc_info=True)
+            continue
+        if key in registry:
+            registry.pop(key, None)
+            changed = True
+    if changed:
+        try:
+            _save_alias_registry(registry)
+        except OSError:
+            logger.exception("保存别名映射表失败")
+    return removed
+
+
+def _formatfactory_watch_dirs():
+    documents = os.path.join(os.path.expanduser("~"), "Documents", "FormatFactory")
+    return [documents] if os.path.isdir(documents) else []
+
+
+def _matches_alias_stem(stem, alias_stem):
+    if stem == alias_stem:
+        return True
+    # 格式工厂可能在文件名后追加 "_1"、"(1)" 或开启“添加设置名称”后的
+    # "[AV1 最终版]" 之类后缀。
+    return (
+        stem.startswith(alias_stem)
+        and stem[len(alias_stem):len(alias_stem) + 1] in (" ", "_", "-", "(", "[")
+    )
+
+
+def find_formatfactory_outputs(registry=None, watch_dirs=None):
+    """找出格式工厂用别名转出来的新文件（排除别名硬链接本身）。"""
+    registry = load_alias_registry() if registry is None else registry
+    dirs = set(watch_dirs if watch_dirs is not None else _formatfactory_watch_dirs())
+    by_stem = {}
+    for alias_path, info in registry.items():
+        if not isinstance(info, dict):
+            continue
+        original = info.get("original")
+        if not original or not os.path.exists(original):
+            continue
+        alias_stem = info.get("alias_stem") or os.path.splitext(
+            os.path.basename(alias_path)
+        )[0]
+        by_stem.setdefault(alias_stem, []).append((alias_path, original))
+        dirs.add(os.path.dirname(alias_path))
+        dirs.add(os.path.dirname(original))
+
+    candidates = []
+    seen = set()
+    for directory in dirs:
+        if not os.path.isdir(directory):
+            continue
+        for dirpath, _dirnames, filenames in os.walk(directory):
+            for filename in filenames:
+                stem = os.path.splitext(filename)[0]
+                for alias_stem, pairs in by_stem.items():
+                    if not _matches_alias_stem(stem, alias_stem):
+                        continue
+                    path = os.path.join(dirpath, filename)
+                    key = os.path.normcase(os.path.normpath(path))
+                    if key in seen:
+                        continue
+                    for alias_path, original in pairs:
+                        try:
+                            if os.path.samefile(path, alias_path) or os.path.samefile(path, original):
+                                continue
+                        except OSError:
+                            pass
+                        seen.add(key)
+                        candidates.append((path, original))
+                        break
+    return candidates
+
+
+def recover_formatfactory_output(output_path, original_path):
+    """把格式工厂产物改回原标题；产物若落在 _ff_alias 内则搬回原视频目录。"""
+    output_path = os.path.normpath(output_path)
+    original_path = os.path.normpath(original_path)
+    extension = os.path.splitext(output_path)[1]
+    parent = os.path.dirname(output_path)
+    if os.path.basename(parent).lower() == ALIAS_DIR_NAME:
+        target_dir = os.path.dirname(original_path)
+    else:
+        target_dir = parent
+    base = os.path.splitext(os.path.basename(original_path))[0]
+    target = os.path.join(target_dir, base + extension)
+    counter = 1
+    while os.path.exists(target):
+        target = os.path.join(target_dir, f"{base}_{counter}{extension}")
+        counter += 1
+    os.makedirs(target_dir, exist_ok=True)
+    os.rename(output_path, target)
+    return target
+
+
+def find_ffprobe_binary():
+    for name in ("ffprobe", "ffprobe.exe"):
+        path = shutil.which(name)
+        if path:
+            return path
+    for path in (
+        os.path.join(os.getcwd(), "ffprobe.exe"),
+        os.path.join(os.getcwd(), "bin", "ffprobe.exe"),
+    ):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def probe_media_duration(ffprobe_path, full_path, timeout=20):
+    """用 ffprobe 读容器时长（秒）；读不到（半成品/损坏）返回 None。"""
+    if not ffprobe_path or not full_path or not os.path.exists(full_path):
+        return None
+    command = [
+        ffprobe_path,
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        full_path,
+    ]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            creationflags=creationflags,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    text = completed.stdout.decode("utf-8", errors="ignore").strip()
+    if not text:
+        return None
+    return _positive_float(text.splitlines()[0].strip())
+
+
+def is_file_released(full_path):
+    """Windows 下独占打开成功 = 没有其他进程（格式工厂）还持有这个文件的句柄。"""
+    if os.name != "nt":
+        return True
+    if not full_path or not os.path.exists(full_path):
+        return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        # GENERIC_READ，共享模式 0，OPEN_EXISTING
+        handle = kernel32.CreateFileW(full_path, 0x80000000, 0, None, 3, 0x80, None)
+        invalid = ctypes.c_void_p(-1).value
+        if not handle or handle in (invalid, 0xFFFFFFFF):
+            return False
+        kernel32.CloseHandle(handle)
+        return True
+    except (OSError, AttributeError):
+        return False
 
 
 def target_extensions_for_mode(scan_mode):
@@ -218,7 +559,7 @@ def aspect_ratio_label(width, height):
     return f"{width // divisor}:{height // divisor}"
 
 
-def parse_ffprobe_metadata(output):
+def parse_ffprobe_metadata(output, fallback_size_bytes=None):
     """解析 ffprobe JSON，并在缺少 bit_rate 时用文件大小/时长回退。"""
     try:
         payload = json.loads((output or "").strip())
@@ -248,7 +589,18 @@ def parse_ffprobe_metadata(output):
         if stream_rates:
             bit_rate = sum(stream_rates)
     duration = _positive_float(format_data.get("duration"))
+    if duration is None:
+        stream_durations = [
+            _positive_float(stream.get("duration"))
+            for stream in streams
+            if isinstance(stream, dict)
+        ]
+        stream_durations = [value for value in stream_durations if value is not None]
+        if stream_durations:
+            duration = max(stream_durations)
     size_bytes = _positive_float(format_data.get("size"))
+    if size_bytes is None:
+        size_bytes = _positive_float(fallback_size_bytes)
     if bit_rate is None and duration and size_bytes:
         bit_rate = size_bytes * 8.0 / duration
     if bit_rate is None:
@@ -441,6 +793,26 @@ class ProgressThrottler:
             if force or now - self._last_emit_at >= self.min_interval:
                 self.emit_func(message)
                 self._last_emit_at = now
+
+
+class MediaAnalysisError(RuntimeError):
+    """Raised when ffprobe cannot produce usable media metadata."""
+
+
+FFPROBE_TIMEOUT_SECONDS = 30
+MAX_TOOL_ERROR_TEXT = 600
+
+
+def _summarize_tool_error(raw_error):
+    """Normalize ffprobe stderr for a compact, actionable failure message."""
+    if isinstance(raw_error, bytes):
+        text = raw_error.decode("utf-8", errors="replace")
+    else:
+        text = str(raw_error or "")
+    text = " ".join(text.split())
+    if len(text) > MAX_TOOL_ERROR_TEXT:
+        return text[:MAX_TOOL_ERROR_TEXT - 1].rstrip() + "…"
+    return text
 
 
 def matches_video_filters(file_size_mb, bitrate_kbps, size_threshold, metric_threshold, filter_mode):
@@ -1125,6 +1497,8 @@ class DragDropTableWidget(QTableView):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.allowed_extensions = VIDEO_EXTENSIONS
+        self.drag_alias_enabled = False
+        self.alias_resolver = None
         self.setDragEnabled(True)
         # 【修改】改为支持 DragDrop (既能拖出也能拖入)
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
@@ -1196,8 +1570,14 @@ class DragDropTableWidget(QTableView):
                 paths.add(path)
 
         for path in paths:
-            if os.path.exists(path):
-                urls.append(QUrl.fromLocalFile(path))
+            if not os.path.exists(path):
+                continue
+            target = path
+            if self.drag_alias_enabled and self.alias_resolver is not None:
+                target = self.alias_resolver(path)
+                if not target:
+                    continue
+            urls.append(QUrl.fromLocalFile(target))
 
         if not urls:
             return
@@ -1285,6 +1665,12 @@ class Worker(QObject):
             return
         self._is_running = True
         self._cancel_event.clear()
+
+        if scan_mode == MODE_VIDEO:
+            # 普通视频模式只按码率筛选；4000 Kbps 是界面默认值，允许用户调整阈值。
+            size_threshold_mb = 0
+            filter_mode = FILTER_METRIC_ONLY
+            advanced_filters = {}
 
         flac_mode = (
             flac_mode
@@ -1504,7 +1890,8 @@ class Worker(QObject):
         progress,
     ):
         checked_count = 0
-        for dirpath, _, filenames in os.walk(folder_path):
+        for dirpath, dirnames, filenames in os.walk(folder_path):
+            dirnames[:] = [d for d in dirnames if d.lower() != ALIAS_DIR_NAME]
             if self._cancel_event.is_set():
                 break
             for filename in filenames:
@@ -1634,10 +2021,15 @@ class Worker(QObject):
                         progress,
                     )
                 if analysis is None:
+                    if self._cancel_event.is_set():
+                        return {"row": None, "cache_hit": cache_hit, "error": None}
                     return {
                         "row": None,
                         "cache_hit": cache_hit,
-                        "error": f"无法分析 {candidate['name']}",
+                        "error": (
+                            f"{candidate['name']}: 媒体信息缺失或 ffprobe 未返回有效码率\n"
+                            f"路径：{candidate['path']}"
+                        ),
                     }
                 cache.set(cache_key, analysis)
 
@@ -1669,15 +2061,22 @@ class Worker(QObject):
                     "cache_hit": cache_hit,
                     "error": None,
                 }
-            if row is not None and scan_mode == MODE_VIDEO and ffmpeg_path:
-                row["thumbnail"] = self._ensure_thumbnail(ffmpeg_path, row, progress)
+            # Quick video mode intentionally skips ffmpeg thumbnail extraction;
+            # metadata-only probing keeps large-folder scans responsive.
             return {"row": row, "cache_hit": cache_hit, "error": None}
+        except MediaAnalysisError as exc:
+            logger.warning("媒体分析失败: %s", candidate["path"], exc_info=True)
+            return {
+                "row": None,
+                "cache_hit": cache_hit,
+                "error": f"{candidate['name']}: {exc}\n路径：{candidate['path']}",
+            }
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             logger.warning("分析文件失败: %s", candidate["path"], exc_info=True)
             return {
                 "row": None,
                 "cache_hit": cache_hit,
-                "error": f"{candidate['name']}: {exc}",
+                "error": f"{candidate['name']}: {exc}\n路径：{candidate['path']}",
             }
 
     def _process_options(self):
@@ -1709,30 +2108,73 @@ class Worker(QObject):
             self._terminate_process(process)
 
     def _analyze_video_bitrate(self, ffprobe_path, full_path, progress):
+        if not ffprobe_path:
+            raise MediaAnalysisError("未找到 ffprobe 可执行文件")
+        if not os.path.isfile(full_path):
+            raise MediaAnalysisError("文件不存在或已被移动")
+        try:
+            file_size = os.path.getsize(full_path)
+        except OSError as exc:
+            raise MediaAnalysisError(f"无法读取文件属性：{exc}") from exc
+        if file_size <= 0:
+            raise MediaAnalysisError("文件大小为 0，可能是不完整文件")
+
         command = build_ffprobe_bitrate_command(ffprobe_path, full_path)
         creation_flags, close_fds_val = self._process_options()
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=creation_flags,
-            close_fds=close_fds_val,
-        )
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=creation_flags,
+                close_fds=close_fds_val,
+            )
+        except OSError as exc:
+            raise MediaAnalysisError(f"无法启动 ffprobe：{exc}") from exc
+
         self._register_process(process)
         try:
-            stdout_bytes, stderr_bytes = process.communicate()
+            try:
+                stdout_bytes, stderr_bytes = process.communicate(
+                    timeout=FFPROBE_TIMEOUT_SECONDS
+                )
+            except subprocess.TimeoutExpired as exc:
+                self._terminate_process(process)
+                stdout_bytes, stderr_bytes = process.communicate()
+                raise MediaAnalysisError(
+                    f"ffprobe 超时（超过 {FFPROBE_TIMEOUT_SECONDS} 秒）"
+                ) from exc
         finally:
             self._unregister_process(process)
         if self._cancel_event.is_set():
             return None
         if process.returncode != 0:
-            error_message = stderr_bytes.decode('utf-8', errors='ignore').strip()
-            progress.emit(f"警告: 分析 '{os.path.basename(full_path)}' 失败。ffprobe 错误: {error_message}", force=True)
-            return None
-        analysis = parse_ffprobe_metadata(stdout_bytes.decode('utf-8', errors='ignore'))
+            error_message = _summarize_tool_error(stderr_bytes)
+            detail = f"ffprobe 退出码 {process.returncode}"
+            if error_message:
+                detail += f"：{error_message}"
+            progress.emit(
+                f"警告: 分析 '{os.path.basename(full_path)}' 失败。{detail}",
+                force=True,
+            )
+            raise MediaAnalysisError(detail)
+
+        stdout_text = stdout_bytes.decode('utf-8', errors='replace')
+        analysis = parse_ffprobe_metadata(stdout_text, fallback_size_bytes=file_size)
         if analysis is None:
-            progress.emit(f"警告: 解析 '{os.path.basename(full_path)}' 的码率失败。", force=True)
-            return None
+            error_message = _summarize_tool_error(stderr_bytes)
+            detail = "ffprobe 输出无法解析或缺少有效码率"
+            if error_message:
+                detail += f"：{error_message}"
+            else:
+                output_hint = _summarize_tool_error(stdout_text)
+                if output_hint:
+                    detail += f"（输出片段：{output_hint}）"
+            progress.emit(
+                f"警告: 解析 '{os.path.basename(full_path)}' 的码率失败。{detail}",
+                force=True,
+            )
+            raise MediaAnalysisError(detail)
         return analysis
 
     def _extract_frame_hashes(self, ffmpeg_path, full_path, duration, progress):
@@ -1914,7 +2356,17 @@ class Worker(QObject):
         full_path = candidate["path"]
         file_size_mb = candidate["size_mb"]
         advanced_filters = advanced_filters if isinstance(advanced_filters, dict) else {}
-        if scan_mode in (MODE_VIDEO, MODE_FLAC_FILTER):
+        if scan_mode == MODE_VIDEO:
+            # 普通视频模式只保留码率严格大于阈值的文件，忽略旧版扩展条件。
+            if not matches_video_filters(
+                file_size_mb,
+                analysis.get("value2"),
+                0,
+                metric_threshold,
+                FILTER_METRIC_ONLY,
+            ):
+                return None
+        elif scan_mode == MODE_FLAC_FILTER:
             if not force_include and not matches_video_filters(
                 file_size_mb,
                 analysis.get("value2"),
@@ -1934,7 +2386,7 @@ class Worker(QObject):
                 return None
         target_size = analysis.get("value3")
         savings = None
-        if scan_mode in VIDEO_MODES or scan_mode == MODE_FLAC_FILTER:
+        if scan_mode == MODE_FLAC_FILTER:
             target_size, savings = estimate_video_target(
                 file_size_mb,
                 analysis.get("duration"),
@@ -2031,6 +2483,7 @@ class FeatureBWidget(QWidget):
     feature_name = "视频筛选器"  # 功能名称
     trigger_scan = pyqtSignal(str, int, int, str, str, str, dict)
     trigger_files_analysis = pyqtSignal(list, int, int, str, str, str, dict)
+    ff_outputs_probed = pyqtSignal(list)
 
     def __init__(self):
         super().__init__()
@@ -2047,6 +2500,13 @@ class FeatureBWidget(QWidget):
         self._flush_timer.setSingleShot(False)
         self._flush_timer.setInterval(80)
         self._flush_timer.timeout.connect(self._flush_pending_videos)
+        self._ff_probe_running = False
+        self._ff_backfill_root = ""
+        self._ff_watch_timer = QTimer(self)
+        self._ff_watch_timer.setInterval(FF_OUTPUT_WATCH_INTERVAL_MS)
+        self._ff_watch_timer.timeout.connect(self._poll_formatfactory_outputs)
+        self.ff_outputs_probed.connect(self._on_ff_outputs_probed)
+        self._ff_watch_timer.start()
         self._setup_ui()  # 初始化用户界面
         self.setup_worker_thread()  # 设置后台线程
         self._load_last_results()
@@ -2118,16 +2578,27 @@ class FeatureBWidget(QWidget):
             self.update_status("拖入文件均已存在或格式不匹配。")
             return
 
+        if mode == MODE_VIDEO:
+            metric_threshold = self.bitrate_spin.value()
+            size_threshold = 0
+            filter_mode = FILTER_METRIC_ONLY
+            advanced_filters = {}
+        else:
+            metric_threshold = self.bitrate_spin.value()
+            size_threshold = self.size_spin.value()
+            filter_mode = self._current_filter_mode()
+            advanced_filters = self._collect_advanced_filters()
+
         self._set_task_active(True)
         self.update_status(f"正在后台分析 {len(paths)} 个拖入文件...")
         self.trigger_files_analysis.emit(
             paths,
-            self.bitrate_spin.value(),
-            self.size_spin.value(),
+            metric_threshold,
+            size_threshold,
             mode,
             flac_mode,
-            self._current_filter_mode(),
-            self._collect_advanced_filters(),
+            filter_mode,
+            advanced_filters,
         )
 
     def _setup_ui(self):
@@ -2238,7 +2709,7 @@ class FeatureBWidget(QWidget):
         mode_layout = QHBoxLayout()
         mode_layout.addWidget(QLabel("筛选模式:"))
         self.mode_combo = QComboBox()
-        self.mode_combo.addItem("视频筛选（高码率/大文件）", MODE_VIDEO)
+        self.mode_combo.addItem("视频快速扫描（默认码率 > 4000 Kbps）", MODE_VIDEO)
         self.mode_combo.addItem("快速重复（大小 + 快速哈希）", MODE_DUPLICATE_QUICK)
         self.mode_combo.addItem("内容重复（完整文件校验）", MODE_DUPLICATE_CONTENT)
         self.mode_combo.addItem("相似视频（独立画面指纹模式）", MODE_SIMILAR_VIDEO)
@@ -2246,7 +2717,8 @@ class FeatureBWidget(QWidget):
         self.mode_combo.addItem("FLAC筛选（高码率/大文件）", MODE_FLAC_FILTER)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         mode_layout.addWidget(self.mode_combo)
-        mode_layout.addWidget(QLabel("筛选预设:"))
+        self.preset_label = QLabel("筛选预设:")
+        mode_layout.addWidget(self.preset_label)
         self.preset_combo = QComboBox()
         for preset_key, preset in VIDEO_FILTER_PRESETS.items():
             self.preset_combo.addItem(preset["label"], preset_key)
@@ -2261,7 +2733,7 @@ class FeatureBWidget(QWidget):
         filter_layout.addWidget(self.metric_label)
         self.bitrate_spin = QSpinBox()
         self.bitrate_spin.setRange(0, 100000)
-        self.bitrate_spin.setValue(10000)
+        self.bitrate_spin.setValue(VIDEO_QUICK_BITRATE_THRESHOLD)
         self.bitrate_spin.setSingleStep(1000)
         filter_layout.addWidget(self.bitrate_spin)
 
@@ -2555,6 +3027,19 @@ class FeatureBWidget(QWidget):
         """)
         self.rename_btn.clicked.connect(self.rename_selected_files)
         action_layout.addWidget(self.rename_btn)
+
+        self.drag_alias_checkbox = QCheckBox("拖拽为格式工厂别名")
+        self.drag_alias_checkbox.setToolTip(
+            "开启后，从结果表格往外拖文件时，先在源文件旁的 _ff_alias 目录里"
+            "创建纯英文名的硬链接，再把别名拖给格式工厂；原文件不改名。"
+        )
+        self.drag_alias_checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
+        action_layout.addWidget(self.drag_alias_checkbox)
+        self.result_table.alias_resolver = self._ensure_drag_alias_link
+        saved_drag_alias = bool(StateManager()._state.get(FEATURE_B_DRAG_ALIAS_KEY, False))
+        self.result_table.drag_alias_enabled = saved_drag_alias
+        self.drag_alias_checkbox.setChecked(saved_drag_alias)
+        self.drag_alias_checkbox.toggled.connect(self._on_drag_alias_toggled)
         action_layout.addStretch()
 
         self.delete_button = QPushButton("删除选中项")
@@ -2619,6 +3104,9 @@ class FeatureBWidget(QWidget):
         self.fps_spin.setValue(float(preset.get("min_fps") or 0))
 
     def _collect_advanced_filters(self):
+        if self._current_mode() == MODE_VIDEO:
+            # 保持视频快速扫描的参数面足够小；旧版筛选项不再参与扫描。
+            return {}
         return {
             "codec": self.codec_combo.currentData() or "all",
             "min_height": int(self.resolution_combo.currentData() or 0),
@@ -2631,7 +3119,10 @@ class FeatureBWidget(QWidget):
         }
 
     def _recalculate_estimates(self, *_args):
-        if not hasattr(self, "result_model") or self._current_mode() == MODE_AUDIO_FLAC:
+        if (
+            not hasattr(self, "result_model")
+            or self._current_mode() in (MODE_AUDIO_FLAC, MODE_VIDEO)
+        ):
             return
         target_bitrate = self.target_bitrate_spin.value()
         for row_index, row in enumerate(self.result_model.rows):
@@ -2706,10 +3197,11 @@ class FeatureBWidget(QWidget):
         lines = [
             f"结果数量：{len(rows)}",
             f"总空间占用：{self._format_space(total_size)}",
-            f"按当前目标码率预计可节省：{self._format_space(total_savings)}",
             "",
             "按编码统计：",
         ]
+        if self._current_mode() != MODE_VIDEO:
+            lines.insert(2, f"按当前目标码率预计可节省：{self._format_space(total_savings)}")
         lines.extend(
             f"  {name}：{self._format_space(size)}"
             for name, size in sorted(codec_sizes.items(), key=lambda item: item[1], reverse=True)
@@ -2721,7 +3213,8 @@ class FeatureBWidget(QWidget):
         )
         lines.append("\n按文件大小统计：")
         lines.extend(f"  {name}：{count} 个" for name, count in size_band_counts.items())
-        self._show_text_dialog("空间统计与预计节省", "\n".join(lines), 640, 560)
+        title = "空间统计" if self._current_mode() == MODE_VIDEO else "空间统计与预计节省"
+        self._show_text_dialog(title, "\n".join(lines), 640, 560)
 
     def _show_text_dialog(self, title, text, width=620, height=480):
         dialog = QDialog(self)
@@ -2765,7 +3258,7 @@ class FeatureBWidget(QWidget):
         layout.addWidget(thumbnail)
 
         form = QFormLayout()
-        details = (
+        details = [
             ("文件名", row.get("name") or "-"),
             ("大小", self._format_space(row.get("value1"))),
             ("码率", f"{row.get('value2')} Kbps" if row.get("value2") is not None else "-"),
@@ -2778,7 +3271,12 @@ class FeatureBWidget(QWidget):
             ("预计节省", self._format_space(row.get("savings")) if row.get("savings") is not None else "-"),
             ("重复/相似分组", f"{row.get('group') or '-'} / {row.get('similarity') or '-'}"),
             ("完整路径", row.get("path") or "-"),
-        )
+        ]
+        if self._current_mode() == MODE_VIDEO:
+            details = [
+                item for item in details
+                if item[0] not in ("预计转换后", "预计节省")
+            ]
         for label, value in details:
             value_label = QLabel(str(value))
             value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -2907,12 +3405,14 @@ class FeatureBWidget(QWidget):
         deleted_count = 0
         missing_count = 0
         failed_count = 0
+        alias_removed = 0
         rows_to_remove = []
         for row in selected_rows:
             row_data = self.result_model.row_data(row)
             if not row_data:
                 continue
             full_path = os.path.normpath(row_data["path"])
+            alias_paths = find_alias_paths_for_original(full_path)
 
             if os.path.exists(full_path):
                 try:
@@ -2920,6 +3420,7 @@ class FeatureBWidget(QWidget):
                     self._result_paths.discard(full_path)
                     rows_to_remove.append(row)
                     deleted_count += 1
+                    alias_removed += remove_alias_paths(alias_paths)
                 except OSError as exc:
                     logger.warning("无法移动文件到回收站: %s", full_path, exc_info=True)
                     self.update_status(f"错误: 无法删除 '{os.path.basename(full_path)}': {exc}")
@@ -2929,14 +3430,135 @@ class FeatureBWidget(QWidget):
                 self._result_paths.discard(full_path)
                 rows_to_remove.append(row)
                 missing_count += 1
+                alias_removed += remove_alias_paths(alias_paths)
         self.result_model.remove_rows(rows_to_remove)
 
         self.update_status(
-            f"操作完成：选中 {selected_total}，回收站 {deleted_count}，已不存在 {missing_count}，失败 {failed_count}。"
+            f"操作完成：选中 {selected_total}，回收站 {deleted_count}，已不存在 {missing_count}，"
+            f"失败 {failed_count}，清理别名 {alias_removed}。"
         )
         if deleted_count or missing_count:
             self._save_last_results()
         self.update_delete_button_state()
+
+    def _on_drag_alias_toggled(self, checked):
+        checked = bool(checked)
+        self.result_table.drag_alias_enabled = checked
+        state = StateManager()
+        if bool(state._state.get(FEATURE_B_DRAG_ALIAS_KEY, False)) != checked:
+            state._state[FEATURE_B_DRAG_ALIAS_KEY] = checked
+            state.save_state()
+        if not hasattr(self, "status_label"):
+            return
+        if checked:
+            self.update_status(
+                "拖拽为格式工厂别名：已开启。从表格拖出的文件会用 _ff_alias 里的纯英文硬链接。"
+            )
+        else:
+            self.update_status("拖拽为格式工厂别名：已关闭。从表格拖出的是原文件。")
+
+    def _ensure_drag_alias_link(self, full_path):
+        try:
+            alias = ensure_alias_hardlink(full_path)
+        except OSError as exc:
+            logger.warning("创建拖拽别名失败: %s", full_path, exc_info=True)
+            self.update_status(
+                f"别名创建失败：{os.path.basename(full_path)}（{exc}）。"
+                "需要在与源文件同卷的 NTFS 磁盘上。"
+            )
+            return ""
+        self.update_status(f"已准备格式工厂别名：{os.path.relpath(alias)}")
+        try:
+            register_alias_mapping(alias, full_path)
+        except OSError:
+            logger.exception("保存格式工厂别名映射失败")
+        self._ff_watch_timer.start()
+        return alias
+
+    def _poll_formatfactory_outputs(self):
+        """每 30 秒检查一次：输出时长追上源视频时，自动改回原标题。"""
+        if self._ff_probe_running:
+            return
+        try:
+            root = self.folder_edit.text().strip()
+            if root and root != self._ff_backfill_root:
+                register_existing_aliases(root)
+                self._ff_backfill_root = root
+            candidates = find_formatfactory_outputs()
+        except Exception:
+            logger.exception("扫描格式工厂输出失败")
+            return
+        candidates = [
+            (output, original)
+            for output, original in candidates
+            if os.path.isfile(output) and os.path.getsize(output) > 0
+        ]
+        if not candidates:
+            return
+        ffprobe_path = find_ffprobe_binary()
+        if not ffprobe_path:
+            logger.warning("未找到 ffprobe，无法按时长判断格式工厂输出是否完成")
+            return
+        self._ff_probe_running = True
+        threading.Thread(
+            target=self._probe_ff_outputs,
+            args=(candidates, ffprobe_path),
+            daemon=True,
+            name="feature-b-ffprobe",
+        ).start()
+
+    def _probe_ff_outputs(self, candidates, ffprobe_path):
+        try:
+            results = []
+            for output_path, original_path in candidates:
+                source_duration = probe_media_duration(ffprobe_path, original_path)
+                output_duration = probe_media_duration(ffprobe_path, output_path)
+                results.append(
+                    (
+                        output_path,
+                        original_path,
+                        source_duration,
+                        output_duration,
+                        is_file_released(output_path),
+                    )
+                )
+        except Exception:
+            logger.exception("ffprobe 检查格式工厂输出时长失败")
+            results = []
+        try:
+            self.ff_outputs_probed.emit(results)
+        except RuntimeError:
+            pass
+
+    @pyqtSlot(list)
+    def _on_ff_outputs_probed(self, results):
+        self._ff_probe_running = False
+        for (
+            output_path,
+            original_path,
+            source_duration,
+            output_duration,
+            released,
+        ) in results:
+            if not source_duration or not output_duration:
+                continue
+            if not released:
+                continue
+            # 是否还在写由“文件句柄已释放”判断；时长只做防中途截断的粗校验。
+            allowed_shortfall = max(
+                FF_OUTPUT_DURATION_TOLERANCE_MIN,
+                source_duration * FF_OUTPUT_DURATION_TOLERANCE_RATIO,
+            )
+            if output_duration + allowed_shortfall < source_duration:
+                continue
+            try:
+                target = recover_formatfactory_output(output_path, original_path)
+            except OSError as exc:
+                logger.warning(
+                    "自动收回格式工厂输出失败: %s", output_path, exc_info=True
+                )
+                continue
+            self.update_status(f"已自动收回格式工厂输出：{os.path.basename(target)}")
 
     def is_special_filename(self, filename):
         """判断名称是否包含特殊字符（保留中英文、数字、点、下划线、横杠、括号、空格、方括号）。"""
@@ -3196,13 +3818,24 @@ class FeatureBWidget(QWidget):
             self._flush_timer.stop()
         self.status_label.setText("正在准备...")
 
-        # 修正变量名引用
-        metric_threshold = self.bitrate_spin.value()
-        size_threshold = self.size_spin.value()
         scan_mode = self._current_mode()
         flac_mode = self._current_flac_mode()
+        if scan_mode == MODE_VIDEO:
+            metric_threshold = self.bitrate_spin.value()
+            size_threshold = 0
+            filter_mode = FILTER_METRIC_ONLY
+            advanced_filters = {}
+        else:
+            metric_threshold = self.bitrate_spin.value()
+            size_threshold = self.size_spin.value()
+            filter_mode = self._current_filter_mode()
+            advanced_filters = self._collect_advanced_filters()
         StateManager().set_last_path("feature_b_folder", folder_path)
-        if scan_mode == MODE_AUDIO_FLAC and flac_mode == FLAC_MODE_FAST:
+        if scan_mode == MODE_VIDEO:
+            self.status_label.setText(
+                f"正在准备视频快速扫描...（仅保留码率 > {metric_threshold} Kbps）"
+            )
+        elif scan_mode == MODE_AUDIO_FLAC and flac_mode == FLAC_MODE_FAST:
             self.status_label.setText("正在准备...（音频快速模式，仅按大小阈值筛选）")
         elif scan_mode == MODE_FLAC_FILTER:
             self.status_label.setText("正在准备 FLAC 筛选...（按码率/大小阈值）")
@@ -3219,8 +3852,8 @@ class FeatureBWidget(QWidget):
             size_threshold,
             scan_mode,
             flac_mode,
-            self._current_filter_mode(),
-            self._collect_advanced_filters(),
+            filter_mode,
+            advanced_filters,
         )
 
     def stop_scan(self):
@@ -3304,12 +3937,17 @@ class FeatureBWidget(QWidget):
 
     def _current_filter_mode(self):
         if not hasattr(self, "filter_mode_combo"):
-            return FILTER_AND
+            return FILTER_METRIC_ONLY if self._current_mode() == MODE_VIDEO else FILTER_AND
+        if self._current_mode() == MODE_VIDEO:
+            return FILTER_METRIC_ONLY
         mode = self.filter_mode_combo.currentData()
         return mode if mode in FILTER_MODES else FILTER_AND
 
     def _on_filter_mode_changed(self, *_args):
-        if self._current_mode() != MODE_VIDEO:
+        if self._current_mode() == MODE_VIDEO:
+            # 视频模式不显示条件关系控件，但码率阈值仍可由用户调整。
+            return
+        if self._current_mode() != MODE_FLAC_FILTER:
             return
         filter_mode = self._current_filter_mode()
         self.bitrate_spin.setEnabled(filter_mode != FILTER_SIZE_ONLY)
@@ -3380,16 +4018,17 @@ class FeatureBWidget(QWidget):
             return
         while self._pending_videos:
             self._flush_pending_videos()
+        mode = self._current_mode()
         snapshot = build_result_snapshot(
-            mode=self._current_mode(),
+            mode=mode,
             folder_path=self.folder_edit.text().strip(),
             metric_threshold=self.bitrate_spin.value(),
-            size_threshold=self.size_spin.value(),
+            size_threshold=0 if mode == MODE_VIDEO else self.size_spin.value(),
             analyze_flac=self._should_analyze_flac(),
             flac_mode=self._current_flac_mode(),
             filter_mode=self._current_filter_mode(),
             advanced_filters=self._collect_advanced_filters(),
-            target_bitrate=self.target_bitrate_spin.value(),
+            target_bitrate=0 if mode == MODE_VIDEO else self.target_bitrate_spin.value(),
             rows=self._collect_result_rows_from_table(),
         )
         try:
@@ -3417,9 +4056,10 @@ class FeatureBWidget(QWidget):
 
             self.folder_edit.setText(snapshot.get("folder_path", "") if isinstance(snapshot, dict) else "")
             filter_mode = snapshot.get("filter_mode", FILTER_AND) if isinstance(snapshot, dict) else FILTER_AND
-            filter_mode_index = self.filter_mode_combo.findData(filter_mode)
-            if filter_mode_index >= 0:
-                self.filter_mode_combo.setCurrentIndex(filter_mode_index)
+            if mode != MODE_VIDEO:
+                filter_mode_index = self.filter_mode_combo.findData(filter_mode)
+                if filter_mode_index >= 0:
+                    self.filter_mode_combo.setCurrentIndex(filter_mode_index)
             flac_mode = snapshot.get("flac_mode") if isinstance(snapshot, dict) else None
             if flac_mode not in (FLAC_MODE_FAST, FLAC_MODE_SAMPLE, FLAC_MODE_EXACT):
                 flac_mode = FLAC_MODE_EXACT if bool(snapshot.get("analyze_flac", True)) else FLAC_MODE_FAST
@@ -3428,27 +4068,36 @@ class FeatureBWidget(QWidget):
                 self.flac_mode_combo.setCurrentIndex(flac_mode_index)
             self._on_flac_mode_changed()
 
-            metric_threshold = int(snapshot.get("metric_threshold", self.bitrate_spin.value()))
-            size_threshold = int(snapshot.get("size_threshold", self.size_spin.value()))
-            self.bitrate_spin.setValue(metric_threshold)
-            self.size_spin.setValue(size_threshold)
+            if mode == MODE_VIDEO:
+                self.bitrate_spin.setValue(
+                    int(snapshot.get("metric_threshold", VIDEO_QUICK_BITRATE_THRESHOLD))
+                    if isinstance(snapshot, dict)
+                    else VIDEO_QUICK_BITRATE_THRESHOLD
+                )
+                self.size_spin.setValue(0)
+            else:
+                metric_threshold = int(snapshot.get("metric_threshold", self.bitrate_spin.value()))
+                size_threshold = int(snapshot.get("size_threshold", self.size_spin.value()))
+                self.bitrate_spin.setValue(metric_threshold)
+                self.size_spin.setValue(size_threshold)
             advanced_filters = snapshot.get("advanced_filters", {}) if isinstance(snapshot, dict) else {}
-            codec_index = self.codec_combo.findData(advanced_filters.get("codec", "all"))
-            if codec_index >= 0:
-                self.codec_combo.setCurrentIndex(codec_index)
-            resolution_index = self.resolution_combo.findData(int(advanced_filters.get("min_height") or 0))
-            if resolution_index >= 0:
-                self.resolution_combo.setCurrentIndex(resolution_index)
-            aspect_index = self.aspect_combo.findData(advanced_filters.get("aspect_ratio", "all"))
-            if aspect_index >= 0:
-                self.aspect_combo.setCurrentIndex(aspect_index)
-            self.duration_spin.setValue(int(advanced_filters.get("min_duration") or 0))
-            self.fps_spin.setValue(float(advanced_filters.get("min_fps") or 0))
-            self.modified_days_spin.setValue(int(advanced_filters.get("max_age_days") or 0))
-            self.similarity_spin.setValue(int(advanced_filters.get("similarity_threshold") or 88))
-            self.target_bitrate_spin.setValue(
-                int(snapshot.get("target_bitrate", advanced_filters.get("target_bitrate", 6000)))
-            )
+            if mode != MODE_VIDEO:
+                codec_index = self.codec_combo.findData(advanced_filters.get("codec", "all"))
+                if codec_index >= 0:
+                    self.codec_combo.setCurrentIndex(codec_index)
+                resolution_index = self.resolution_combo.findData(int(advanced_filters.get("min_height") or 0))
+                if resolution_index >= 0:
+                    self.resolution_combo.setCurrentIndex(resolution_index)
+                aspect_index = self.aspect_combo.findData(advanced_filters.get("aspect_ratio", "all"))
+                if aspect_index >= 0:
+                    self.aspect_combo.setCurrentIndex(aspect_index)
+                self.duration_spin.setValue(int(advanced_filters.get("min_duration") or 0))
+                self.fps_spin.setValue(float(advanced_filters.get("min_fps") or 0))
+                self.modified_days_spin.setValue(int(advanced_filters.get("max_age_days") or 0))
+                self.similarity_spin.setValue(int(advanced_filters.get("similarity_threshold") or 88))
+                self.target_bitrate_spin.setValue(
+                    int(snapshot.get("target_bitrate", advanced_filters.get("target_bitrate", 6000)))
+                )
 
             self.result_model.clear()
             self._result_paths.clear()
@@ -3478,20 +4127,32 @@ class FeatureBWidget(QWidget):
         is_audio = mode == MODE_AUDIO_FLAC
         is_regular_video = mode == MODE_VIDEO
         is_video_like = is_regular_video or mode == MODE_FLAC_FILTER
-        for option_layout in (self.advanced_filter_layout, self.estimate_layout):
-            for index in range(option_layout.count()):
-                widget = option_layout.itemAt(index).widget()
-                if widget is not None:
-                    widget.setVisible(is_video_like)
+        # 普通视频模式只保留目录和码率阈值；这些旧版扩展条件仍
+        # 只供 FLAC 筛选兼容使用，不再出现在视频快速扫描界面。
+        show_extended = mode == MODE_FLAC_FILTER
+        for index in range(self.advanced_filter_layout.count()):
+            widget = self.advanced_filter_layout.itemAt(index).widget()
+            if widget is not None:
+                widget.setVisible(show_extended)
+        for index in range(self.estimate_layout.count()):
+            widget = self.estimate_layout.itemAt(index).widget()
+            if widget is not None:
+                if widget in (self.similarity_label, self.similarity_spin):
+                    widget.setVisible(mode == MODE_SIMILAR_VIDEO)
+                else:
+                    widget.setVisible(show_extended)
         self.similarity_label.setVisible(mode == MODE_SIMILAR_VIDEO)
         self.similarity_spin.setVisible(mode == MODE_SIMILAR_VIDEO)
         self.preset_combo.setEnabled(is_video_like)
+        self.preset_label.setVisible(is_video_like and not is_regular_video)
+        self.preset_combo.setVisible(is_video_like and not is_regular_video)
         self.metric_label.setVisible(is_audio or is_video_like)
         self.bitrate_spin.setVisible(is_audio or is_video_like)
-        self.size_label.setVisible(is_audio or is_video_like)
-        self.size_spin.setVisible(is_audio or is_video_like)
-        self.filter_mode_label.setVisible(is_video_like)
-        self.filter_mode_combo.setVisible(is_video_like)
+        show_size = is_audio or mode == MODE_FLAC_FILTER
+        self.size_label.setVisible(show_size)
+        self.size_spin.setVisible(show_size)
+        self.filter_mode_label.setVisible(mode == MODE_FLAC_FILTER)
+        self.filter_mode_combo.setVisible(mode == MODE_FLAC_FILTER)
         self.flac_mode_label.setVisible(is_audio)
         self.flac_mode_combo.setVisible(is_audio)
 
@@ -3512,16 +4173,21 @@ class FeatureBWidget(QWidget):
             self._on_flac_mode_changed()
         else:
             descriptions = {
-                MODE_VIDEO: "筛选高码率、大文件或指定编码/分辨率/时长/帧率的视频，并估算转换后空间。",
+                MODE_VIDEO: "快速扫描视频，默认仅列出码率超过 4000 Kbps 的文件。",
                 MODE_FLAC_FILTER: "筛选高码率或大文件的 FLAC 音频，并显示码率、时长等参数。",
                 MODE_DUPLICATE_QUICK: "按文件大小和头中尾快速哈希查找高度可信的完全相同文件。",
                 MODE_DUPLICATE_CONTENT: "结合完整文件校验、时长、分辨率和音视频参数识别改名副本。",
                 MODE_SIMILAR_VIDEO: "抽取多个时间点的画面指纹，查找不同码率、分辨率或带水印的同源视频。",
             }
             self.desc_label.setText(descriptions.get(mode, descriptions[MODE_VIDEO]))
-            self.metric_label.setText("码率阈值 (Kbps):")
+            self.metric_label.setText(
+                "码率阈值（默认 4000 Kbps）："
+                if mode == MODE_VIDEO else "码率阈值 (Kbps):"
+            )
             self.bitrate_spin.setRange(0, 100000)
-            self.bitrate_spin.setValue(10000)
+            self.bitrate_spin.setValue(
+                VIDEO_QUICK_BITRATE_THRESHOLD if mode == MODE_VIDEO else 10000
+            )
             self.bitrate_spin.setSingleStep(1000)
             self.bitrate_spin.setEnabled(True)
             if mode == MODE_FLAC_FILTER:
@@ -3540,7 +4206,7 @@ class FeatureBWidget(QWidget):
                     "分组", "相似度 (%)", "完整路径",
                 ])
                 self.result_table.set_allowed_extensions(VIDEO_EXTENSIONS)
-            if is_video_like:
+            if mode == MODE_FLAC_FILTER:
                 self._on_filter_mode_changed()
 
         self._resize_table_headers()
